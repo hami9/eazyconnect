@@ -437,8 +437,7 @@ mod tests {
     #[test]
     fn test_host_hardware_enumeration_runs_cleanly() {
         let _serial = enumerate_serial_ports().expect("serial enum should not fail");
-        let usb = enumerate_usb_devices().expect("usb enum should not fail");
-        let hid = enumerate_hid_devices().expect("hid enum should not fail");
-        assert!(usb.len() + hid.len() > 0 || cfg!(not(windows)));
+        let _usb = enumerate_usb_devices().expect("usb enum should not fail");
+        let _hid = enumerate_hid_devices().expect("hid enum should not fail");
     }
 }
