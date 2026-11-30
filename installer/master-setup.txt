@@ -1,0 +1,17 @@
+EazyConnect Master
+
+1. Open Start EazyConnect Master from the Start menu. Enter a private invite
+   code of 12 to 128 letters, digits, hyphens or underscores. Keep the
+   master window open.
+2. If Windows Firewall asks about network access, allow Private networks
+   on the trusted LAN.
+3. Copy the HTTPS address and TLS SHA-256 Pin from the master window.
+   Give the address, pin and invite code to the client devices.
+4. On the management PC, open EazyConnect, enter the address and pin,
+   then open Network to sign in as admin. The first-run admin password
+   is in %LOCALAPPDATA%\eazyconnect-server\bootstrap-admin.txt.
+
+Run EazyConnect Setup as Client on the other computers.
+
+Master updates
+https://github.com/hami9/eazyconnect/blob/v0.4.0/README.md#master-updates

@@ -27,7 +27,9 @@ EazyConnect is a Rust platform for LAN file synchronization, encrypted peer mess
 
 ## Build & Verify
 
-Requires Rust toolchain (`cargo` / `rustc`, Rust 2021 edition).
+For Windows x64, download the **Setup EXE** from [Releases](https://github.com/hami9/eazyconnect/releases/latest). Select **Master** on the management PC and **Client** on the other PCs. Setup lets you choose the destination and desktop shortcuts and downloads the Microsoft Visual C++ runtime when needed.
+
+Building from source requires the Rust toolchain (`cargo` / `rustc`, Rust 2021 edition).
 
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
