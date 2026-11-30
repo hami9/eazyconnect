@@ -350,7 +350,7 @@ $RepoRoot = if (Test-Path (Join-Path $ScriptDir '..\Cargo.toml')) {
                                 <TextBox x:Name="TxtMasterUrl" Grid.Column="0" Text="https://127.0.0.1:8000"/>
                                 <Button x:Name="BtnSetupDiscover" Grid.Column="2" Content="Discover Nearby" Style="{StaticResource PrimaryBtn}"/>
                             </Grid>
-                            <TextBlock Text="Optional: click Discover Nearby to find a running Master Server on your LAN/VPN automatically. You can also connect anytime inside the app." FontSize="11.5" Foreground="#949BA4" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                            <TextBlock Text="Discover Nearby lists candidate servers. Enter the address supplied by your administrator. For a self-signed certificate, enter the fingerprint from the master console in Advanced settings." FontSize="11.5" Foreground="#949BA4" TextWrapping="Wrap" Margin="0,0,0,10"/>
                         </StackPanel>
                     </Border>
 
@@ -1050,6 +1050,7 @@ function Start-EazyConnectInstall {
         RepoDir     = $RepoRoot
         ScriptDir   = $ScriptDir
         IconSrc     = Join-Path $ScriptDir 'eazyconnect.ico'
+        UpdaterSrc  = Join-Path $ScriptDir 'update-master.ps1'
     }
 
     Run-BackgroundTask {
@@ -1114,6 +1115,9 @@ function Start-EazyConnectInstall {
             if (Test-Path $P.IconSrc) {
                 Copy-Item $P.IconSrc (Join-Path $P.InstallDir 'eazyconnect.ico') -Force
             }
+            if ($P.RoleMode -ne 'client' -and (Test-Path -LiteralPath $P.UpdaterSrc)) {
+                Copy-Item -LiteralPath $P.UpdaterSrc -Destination $P.InstallDir -Force
+            }
 
             if ($P.RoleMode -ne 'server' -and $P.MasterUrl) {
                 & $prog 60 "Saving Desktop App connection preferences..."
@@ -1127,9 +1131,8 @@ function Start-EazyConnectInstall {
                 }
                 $cfgObj | Add-Member -NotePropertyName 'master' -NotePropertyValue $P.MasterUrl -Force
                 $cfgObj | Add-Member -NotePropertyName 'verify' -NotePropertyValue $true -Force
-                if ($P.TlsPin) {
-                    $cfgObj | Add-Member -NotePropertyName 'tls_pin_hex' -NotePropertyValue $P.TlsPin -Force
-                }
+                $cfgObj | Add-Member -NotePropertyName 'tls_pin_hex' -NotePropertyValue $P.TlsPin -Force
+                $cfgObj | Add-Member -NotePropertyName 'trust_version' -NotePropertyValue 1 -Force
                 $cfgObj | ConvertTo-Json -Depth 6 | Set-Content -Path $cfgFile -Encoding UTF8
                 & $log "Saved client config -> $cfgFile"
             }
@@ -1326,7 +1329,6 @@ $BtnSetupDiscover.Add_Click({
         param($S, $Exe)
         $out = & $Exe discover --timeout-ms 1500 2>&1
         $foundUrl = $null
-        $foundPin = $null
         foreach ($line in $out) {
             $ts = (Get-Date).ToString("HH:mm:ss")
             $msg = "$line"
@@ -1334,9 +1336,8 @@ $BtnSetupDiscover.Add_Click({
                 $S.LogBox.AppendText("[$ts] $msg`r`n")
                 $S.LogBox.ScrollToEnd()
             })
-            if ((-not $foundUrl) -and ($msg -match '^(https?://[^\s|]+).*tls_pin=([0-9a-fA-F]{64}|<none>)')) {
+            if ((-not $foundUrl) -and ($msg -match '^(https?://[^\s|]+).*sig_valid=true ')) {
                 $foundUrl = $Matches[1]
-                if ($Matches[2] -ne '<none>') { $foundPin = $Matches[2] }
             }
         }
         $S.Window.Dispatcher.Invoke([Action]{
@@ -1344,9 +1345,7 @@ $BtnSetupDiscover.Add_Click({
             $btn.IsEnabled = $true
             $btn.Content = "Discover Nearby"
             if ($foundUrl) {
-                $S.Window.FindName("TxtMasterUrl").Text = $foundUrl
-                if ($foundPin) { $S.Window.FindName("TxtTlsPin").Text = $foundPin }
-                $S.FooterText.Text = "Found Master Server: $foundUrl"
+                $S.FooterText.Text = "Discovered $foundUrl. Verify the address with your administrator before entering it."
             } else {
                 $S.FooterText.Text = "No LAN Master answered; you can still connect manually inside the app."
             }

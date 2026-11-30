@@ -210,14 +210,9 @@ async fn cmd_enroll(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     cfg.master = Some(resolved_url.clone());
     cfg.client_id = Some(cid.clone());
     cfg.role = Some(tok.role.clone());
-    if let Some(pin) = opts.tls_pin.clone() {
-        cfg.tls_pin_hex = Some(pin);
-    }
-    if let Some(ca) = opts.tls_ca.as_ref() {
-        cfg.tls_ca_pem_path = Some(ca.display().to_string());
-    }
+    persist_tls_overrides(opts, &mut cfg);
     cfg.verify = !opts.insecure_http;
-    cfg.set_token(&cid, &tok.token)?;
+    cfg.sealed_token_hex = Some(client.token_scope(&cid).seal(&tok.token)?);
     let saved_path = save_client_config(&cfg, opts.config_path.as_deref())?;
 
     println!(
@@ -247,11 +242,9 @@ async fn cmd_login(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     cfg.client_id = Some(cid.clone());
     cfg.username = Some(username.clone());
     cfg.role = Some(tok.role.clone());
-    if let Some(pin) = opts.tls_pin.clone() {
-        cfg.tls_pin_hex = Some(pin);
-    }
+    persist_tls_overrides(opts, &mut cfg);
     cfg.verify = !opts.insecure_http;
-    cfg.set_token(&cid, &tok.token)?;
+    cfg.sealed_token_hex = Some(client.token_scope(&cid).seal(&tok.token)?);
     let saved_path = save_client_config(&cfg, opts.config_path.as_deref())?;
 
     println!(
@@ -276,7 +269,7 @@ async fn cmd_create_user(opts: &GlobalOpts, args: &[String]) -> Result<(), Strin
 
     let cfg = load_client_config(opts.config_path.as_deref())?;
     let (client, _) = build_http_client(opts, &cfg)?;
-    let token = load_bearer_from_cfg(opts, &cfg)?;
+    let token = load_bearer_from_cfg(&client, opts, &cfg)?;
     client
         .create_user(
             &token,
@@ -329,7 +322,7 @@ async fn cmd_upload(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
 
     let cfg = load_client_config(opts.config_path.as_deref())?;
     let (client, _) = build_http_client(opts, &cfg)?;
-    let token = load_bearer_from_cfg(opts, &cfg)?;
+    let token = load_bearer_from_cfg(&client, opts, &cfg)?;
 
     let body = if e2e {
         let cid = resolve_client_id(opts, &cfg);
@@ -355,7 +348,7 @@ async fn cmd_list(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     }
     let cfg = load_client_config(opts.config_path.as_deref())?;
     let (client, _) = build_http_client(opts, &cfg)?;
-    let token = load_bearer_from_cfg(opts, &cfg)?;
+    let token = load_bearer_from_cfg(&client, opts, &cfg)?;
     let list = client.list_files(&token, owner.as_deref()).await?;
     println!("Files for owner '{}':", list.owner);
     for f in list.files {
@@ -398,7 +391,7 @@ async fn cmd_download(opts: &GlobalOpts, args: &[String]) -> Result<(), String> 
 
     let cfg = load_client_config(opts.config_path.as_deref())?;
     let (client, _) = build_http_client(opts, &cfg)?;
-    let token = load_bearer_from_cfg(opts, &cfg)?;
+    let token = load_bearer_from_cfg(&client, opts, &cfg)?;
     let cid = resolve_client_id(opts, &cfg);
     let owner = owner_override
         .or_else(|| cfg.username.clone())
@@ -457,7 +450,7 @@ async fn cmd_sync(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
 
     let cfg = load_client_config(opts.config_path.as_deref())?;
     let (client, _) = build_http_client(opts, &cfg)?;
-    let token = load_bearer_from_cfg(opts, &cfg)?;
+    let token = load_bearer_from_cfg(&client, opts, &cfg)?;
     let cid = resolve_client_id(opts, &cfg);
 
     let summary = if e2e {
@@ -809,7 +802,7 @@ async fn cmd_diag(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
 
     if upload {
         let (client, _) = build_http_client(opts, &cfg)?;
-        let token = load_bearer_from_cfg(opts, &cfg)?;
+        let token = load_bearer_from_cfg(&client, opts, &cfg)?;
         let saved = client.send_report(&token, &val).await?;
         println!("Uploaded diagnostic report -> {saved}");
     }
@@ -933,9 +926,23 @@ fn build_http_client(
     Ok((client, url))
 }
 
-fn load_bearer_from_cfg(opts: &GlobalOpts, cfg: &ClientConfig) -> Result<String, String> {
+fn persist_tls_overrides(opts: &GlobalOpts, cfg: &mut ClientConfig) {
+    if let Some(pin) = opts.tls_pin.as_deref().map(str::trim).filter(|pin| !pin.is_empty()) {
+        cfg.tls_pin_hex = Some(pin.to_string());
+        cfg.tls_ca_pem_path = None;
+    } else if let Some(ca) = &opts.tls_ca {
+        cfg.tls_pin_hex = None;
+        cfg.tls_ca_pem_path = Some(ca.display().to_string());
+    }
+}
+
+fn load_bearer_from_cfg(
+    client: &MasterHttpClient,
+    opts: &GlobalOpts,
+    cfg: &ClientConfig,
+) -> Result<String, String> {
     let cid = resolve_client_id(opts, cfg);
-    load_bearer_token(&cid, cfg)
+    load_bearer_token(client, &cid, cfg)
 }
 
 fn load_or_create_vault_key(

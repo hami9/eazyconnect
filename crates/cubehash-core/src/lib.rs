@@ -7,6 +7,7 @@ pub mod custody;
 pub mod error;
 pub mod honey;
 pub mod hybrid;
+mod kernel;
 pub mod mesh;
 pub mod primitives;
 pub mod spiral;
@@ -24,8 +25,9 @@ pub use error::{CubeHashError, Result};
 pub use honey::{DteEngine, HoneyProfile};
 pub use hybrid::{HybridTriMix, HybridTriMixHasher};
 pub use mesh::{
-    build_custody_bundle, CellularMesh, DeliveryAck, DuplexCubeSession, EphemeralCubeAlgorithm,
-    MeshAuditStats, PayloadMode, ReceiveOutcome, UniqueWireCube, WirePacket,
+    build_custody_bundle, AckOutcome, CellularMesh, DeliveryAck, DuplexCubeSession,
+    EphemeralCubeAlgorithm, EpochHop, MeshAuditStats, PayloadMode, ReceiveOutcome, UniqueWireCube,
+    WirePacket,
 };
 pub use primitives::{
     lag1_bit_autocorrelation, ones_ratio, pearson_chi_square_uniform,

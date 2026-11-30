@@ -111,18 +111,18 @@ pub enum UiEvent {
     DiscoveryDone(Vec<DiscoveredMaster>),
     HardwareChecked(SystemHardwareReport),
     AutoConnectOk {
-        master_url: String,
-        tls_pin_hex: Option<String>,
-        client_id: String,
-        token: Option<(String, String)>,
+        attempt: u64,
+        request_config: eazyconnect_core::ClientConfig,
+        sealed_token: Option<(String, String)>,
         peers: Vec<PeerIdentity>,
     },
-    AutoConnectFailed(String),
+    AutoConnectFailed(u64, String),
     LoginOk {
+        attempt: u64,
         username: String,
         role: String,
-        token: String,
-        master_url: String,
+        sealed_token: String,
+        request_config: eazyconnect_core::ClientConfig,
     },
     UserCreated(String),
     FileTransferProgress {
@@ -139,8 +139,8 @@ pub enum UiEvent {
         msg: String,
         is_error: bool,
     },
-    NodeEvent(NodeEvent),
-    DisconnectedCleanly,
+    NodeEvent(u64, NodeEvent),
+    DisconnectedCleanly(u64),
 }
 
 /// Normalizes user-entered server addresses (`192.168.1.10`, `192.168.1.10:8000`, `https://...`).
@@ -180,17 +180,30 @@ pub fn normalize_server_url(raw: &str, insecure_http: bool) -> String {
     }
 }
 
-/// Builds a unicast UDP 37020 probe address if `url` points to a direct IPv4 host.
-pub fn discovery_target_for_server(url: &str) -> Option<SocketAddr> {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let authority = rest.split('/').next()?;
-    let host = if let Some(stripped) = authority.strip_prefix('[') {
-        stripped.split(']').next()?
-    } else {
-        authority.split(':').next()?
-    };
-    let ip: IpAddr = host.parse().ok()?;
-    Some(SocketAddr::new(ip, DEFAULT_DISCOVERY_PORT))
+/// Accept discovery addresses only for an independently pinned certificate.
+pub fn verified_discovery_url<'a>(
+    server: &DiscoveredMaster,
+    url: &'a str,
+    trusted_pin: &str,
+) -> Result<&'a str, &'static str> {
+    use eazyconnect_core::parse_sha256_pin_hex;
+
+    let pin = parse_sha256_pin_hex(trusted_pin).map_err(|_| {
+        "Enter the TLS fingerprint from the master console to select a discovered address. For a CA-signed server, enter its verified address directly."
+    })?;
+    let advertised = server
+        .tls_cert_sha256_hex
+        .as_deref()
+        .and_then(|value| parse_sha256_pin_hex(value).ok());
+    if !server.signature_valid
+        || !server.https
+        || !url.starts_with("https://")
+        || (url != server.url && !server.alternate_urls.iter().any(|alt| alt == url))
+        || advertised != Some(pin)
+    {
+        return Err("Discovery does not match the trusted master. Check the address and fingerprint with your administrator.");
+    }
+    Ok(url)
 }
 
 pub fn broadcast_discovery_target() -> SocketAddr {
@@ -335,10 +348,31 @@ mod tests {
     }
 
     #[test]
-    fn test_discovery_target_extracts_unicast_ip() {
-        let addr = discovery_target_for_server("https://10.188.97.223:8000").unwrap();
-        assert_eq!(addr.to_string(), "10.188.97.223:37020");
-        assert!(discovery_target_for_server("https://master.local:8000").is_none());
+    fn discovery_requires_an_independent_pin_for_every_endpoint() {
+        let pin = "ab".repeat(32);
+        let mut server = DiscoveredMaster {
+            url: "https://lan:8000".into(),
+            host: "lan".into(),
+            port: 8000,
+            https: true,
+            source_ip: "127.0.0.1".into(),
+            tls_cert_sha256_hex: Some(pin.clone()),
+            master_ed25519_pub_hex: String::new(),
+            signature_valid: true,
+            alternate_urls: vec!["https://vpn:8000".into(), "http://lan:8000".into()],
+        };
+        for url in [&server.url, &server.alternate_urls[0]] {
+            assert!(verified_discovery_url(&server, url, "").is_err());
+            assert!(verified_discovery_url(&server, url, &"cd".repeat(32)).is_err());
+            assert_eq!(
+                verified_discovery_url(&server, url, &pin.to_uppercase()),
+                Ok(url.as_str())
+            );
+        }
+        assert!(verified_discovery_url(&server, &server.alternate_urls[1], &pin).is_err());
+        assert!(verified_discovery_url(&server, "https://other:8000", &pin).is_err());
+        server.signature_valid = false;
+        assert!(verified_discovery_url(&server, &server.url, &pin).is_err());
     }
 
     #[test]

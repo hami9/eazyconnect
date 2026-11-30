@@ -17,7 +17,7 @@ EazyConnect is a Rust platform for LAN file synchronization, encrypted peer mess
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/cubehash-core` | [CubeHash 1.0.2](https://github.com/hami9/cubehash/releases/tag/v1.0.2), the vendored cellular 3-cube cryptography engine |
+| `crates/cubehash-core` | [CubeHash 1.0.3](https://github.com/hami9/cubehash/releases/tag/v1.0.3), the vendored cellular 3-cube cryptography engine |
 | `crates/eazyconnect-hw` | Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), TPM 2.0 CNG probe, Registry `MachineGuid` binding, Win32 adapter/VPN inspection, COM/Serial (`serialport`), USB (`nusb`), and Windows HID (`SetupAPI`/`HidD_*`) |
 | `crates/eazyconnect-core` | Wire protocol (`RelayFrame`, 256-byte bucket-padded `EazyAppMessage` including chunked `FileChunk` transfers & `FileTransferAssembler`), Ed25519-signed UDP `37020` LAN discovery beacons, TLS 1.3 CA / SHA-256 pinning, `EZV1` E2E file vault envelopes, and `BLAKE3` delta manifest |
 | `crates/eazyconnect-server` | Headless HTTPS + WSS Master Server, Argon2id user auth, Ed25519 TOFU device enrollment + invite gate, `BLAKE3` file storage host, zero-knowledge blind `/ws` relay, UDP discovery responder, and Windows startup task helper |
@@ -81,7 +81,25 @@ With `--e2e`, files are encrypted client-side using hardware-bound HKDF + `XChaC
 
 ### 5. CubeHash E2E Chat & Hardware Bridging
 
-CubeHash 1.0.2 changes the peer packet and ratchet format. Upgrade the master first, then update both peers before pairing them again for E2E chat, file transfer, or hardware bridging. The upgraded master can still relay between two older clients.
+CubeHash 1.0.3 authenticates epoch changes and supports recovery after an acknowledgment goes missing. Upgrade the master first, then update both peers before pairing them again. The master keeps 1.0.3, 1.0.2, and earlier clients in separate wire compatibility groups.
+
+## Master updates
+
+On Windows x64, run the bundled updater from the folder containing `eazyconnect-server.exe`. Register it under the account that runs the master. The task checks daily while that account is signed in and stages the SHA-256-verified binary from the latest stable GitHub release under `%LOCALAPPDATA%\EazyConnect\updates`.
+
+If Windows flags the script as downloaded, compare its SHA-256 with `SHA256SUMS.txt` from the official release, then run `Unblock-File -LiteralPath .\update-master.ps1`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\update-master.ps1 -Register
+```
+
+The scheduled task leaves the master running. During maintenance, stop the master and its restart task, run the command below, then restart with the same options. The updater saves the previous executable alongside the new one. Pass `-CurrentVersion 0.3.0` on a 0.3.0 installation where `--version` is unavailable. Use `-MasterPath` when running the script from another folder.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\update-master.ps1 -Apply
+```
+
+Dependabot opens PRs for Cargo and GitHub Actions dependency updates from the repository configuration in `.github/dependabot.yml`.
 
 ```powershell
 # Terminal E2E peer chat

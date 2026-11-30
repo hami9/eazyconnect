@@ -32,6 +32,10 @@ pub struct MasterHttpClient {
 }
 
 impl MasterHttpClient {
+    pub fn token_scope(&self, client_id: &str) -> eazyconnect_core::config::TokenScope {
+        eazyconnect_core::config::TokenScope::new(client_id, &self.endpoint, &self.tls_config)
+    }
+
     pub fn new(
         base_url: &str,
         tls_config: ClientTlsConfig,

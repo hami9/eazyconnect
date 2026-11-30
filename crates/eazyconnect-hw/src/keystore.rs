@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::PrivateFile;
 use cubehash_core::primitives::hmac_sha256_parts;
 use cubehash_core::OsBoundHardwareProvider;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -99,11 +100,13 @@ impl DeviceIdentity {
         let tpm_available = detect_tpm_cng();
         let entropy = build_dpapi_entropy(&client_id, passphrase);
 
-        if file_path.exists() {
+        let file =
+            PrivateFile::lock(&file_path).map_err(|e| format!("failed to lock keystore: {e}"))?;
+        if file_path.try_exists().map_err(|e| e.to_string())? {
             let raw = fs::read_to_string(&file_path)
                 .map_err(|e| format!("failed to read keystore {}: {e}", file_path.display()))?;
-            let disk: KeystoreDiskFile = serde_json::from_str(&raw)
-                .map_err(|e| format!("corrupted keystore file: {e}"))?;
+            let disk: KeystoreDiskFile =
+                serde_json::from_str(&raw).map_err(|e| format!("corrupted keystore file: {e}"))?;
             if disk.client_id != client_id {
                 return Err("keystore client_id mismatch".to_string());
             }
@@ -195,7 +198,7 @@ impl DeviceIdentity {
             sealed_blob_hex: sealed_blob_hex.clone(),
             trusted_peers: HashMap::new(),
         };
-        write_private_json(&file_path, &disk)?;
+        write_private_json(&file, &disk)?;
 
         let mut effective_secret = derive_effective_device_secret(&device_secret, passphrase);
         let hw = OsBoundHardwareProvider::from_host_and_secret_with_machine_id(
@@ -252,52 +255,60 @@ impl DeviceIdentity {
 
     /// Checks whether `peer_id`'s presented Ed25519 key matches the pinned key (TOFU on first sight).
     pub fn verify_or_pin_peer(&mut self, peer_id: &str, peer_pub: [u8; 32]) -> Result<(), String> {
-        let _ = VerifyingKey::from_bytes(&peer_pub)
-            .map_err(|_| "invalid Ed25519 public key".to_string())?;
-        if let Some(pinned) = self.trusted_peers.get(peer_id) {
-            if pinned != &peer_pub {
-                return Err(format!(
-                    "SECURITY ALERT: Ed25519 key for '{peer_id}' changed! Expected {}, got {}",
-                    hex::encode(pinned),
-                    hex::encode(peer_pub)
-                ));
-            }
-            return Ok(());
-        }
-        self.trusted_peers.insert(peer_id.to_string(), peer_pub);
-        self.persist_trusted_peers()
+        self.update_peer_pin(peer_id, peer_pub, false)
     }
 
     /// Explicitly sets/updates a pinned peer Ed25519 key after out-of-band verification.
     pub fn pin_peer_key(&mut self, peer_id: &str, peer_pub: [u8; 32]) -> Result<(), String> {
-        let _ = VerifyingKey::from_bytes(&peer_pub)
-            .map_err(|_| "invalid Ed25519 public key".to_string())?;
-        self.trusted_peers.insert(peer_id.to_string(), peer_pub);
-        self.persist_trusted_peers()
+        self.update_peer_pin(peer_id, peer_pub, true)
     }
 
     pub fn trusted_peer_key(&self, peer_id: &str) -> Option<[u8; 32]> {
         self.trusted_peers.get(peer_id).copied()
     }
 
-    fn persist_trusted_peers(&self) -> Result<(), String> {
-        let Some(path) = &self.keystore_path else {
-            return Ok(());
-        };
-        let trusted_hex = self
-            .trusted_peers
-            .iter()
-            .map(|(k, v)| (k.clone(), hex::encode(v)))
-            .collect();
-        let disk = KeystoreDiskFile {
-            version: 1,
-            client_id: self.client_id.clone(),
-            backend: self.backend_label.clone(),
-            ed25519_public_hex: self.ed25519_pub_hex(),
-            sealed_blob_hex: self.sealed_blob_hex.clone(),
-            trusted_peers: trusted_hex,
-        };
-        write_private_json(path, &disk)
+    fn update_peer_pin(
+        &mut self,
+        peer_id: &str,
+        peer_pub: [u8; 32],
+        replace: bool,
+    ) -> Result<(), String> {
+        VerifyingKey::from_bytes(&peer_pub)
+            .map_err(|_| "invalid Ed25519 public key".to_string())?;
+        if let Some(path) = &self.keystore_path {
+            let file = PrivateFile::lock(path).map_err(|e| e.to_string())?;
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            let mut disk: KeystoreDiskFile =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if disk.client_id != self.client_id
+                || disk.ed25519_public_hex != self.ed25519_pub_hex()
+                || disk.sealed_blob_hex != self.sealed_blob_hex
+            {
+                return Err("device identity changed on disk; reload the keystore".to_string());
+            }
+            let presented = hex::encode(peer_pub);
+            let current = disk.trusted_peers.get(peer_id);
+            if !replace && current.is_some_and(|pinned| pinned != &presented) {
+                return Err(format!(
+                    "SECURITY ALERT: Ed25519 key for '{peer_id}' changed!"
+                ));
+            }
+            if current != Some(&presented) {
+                disk.trusted_peers.insert(peer_id.to_string(), presented);
+                write_private_json(&file, &disk)?;
+            }
+        } else if !replace
+            && self
+                .trusted_peers
+                .get(peer_id)
+                .is_some_and(|pinned| pinned != &peer_pub)
+        {
+            return Err(format!(
+                "SECURITY ALERT: Ed25519 key for '{peer_id}' changed!"
+            ));
+        }
+        self.trusted_peers.insert(peer_id.to_string(), peer_pub);
+        Ok(())
     }
 }
 
@@ -372,16 +383,10 @@ fn default_keystore_dir() -> Result<PathBuf, String> {
     Err("unable to determine default keystore directory; pass --keystore-dir".to_string())
 }
 
-fn write_private_json(path: &Path, disk: &KeystoreDiskFile) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(disk).map_err(|e| e.to_string())?;
-    fs::write(path, json)
-        .map_err(|e| format!("failed to write keystore {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+fn write_private_json(file: &PrivateFile, disk: &KeystoreDiskFile) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(disk).map_err(|e| e.to_string())?;
+    file.write(&json)
+        .map_err(|e| format!("failed to write keystore: {e}"))
 }
 
 #[cfg(windows)]
@@ -391,7 +396,7 @@ fn platform_backend_name() -> &'static str {
 
 #[cfg(not(windows))]
 fn platform_backend_name() -> &'static str {
-    "unix-host-bound"
+    "os-keyring"
 }
 
 /// Reads the OS-unique machine identifier (`MachineGuid` from Windows Registry, `/etc/machine-id` on Unix).
@@ -409,15 +414,8 @@ pub fn detect_os_machine_id() -> Option<String> {
     let value_name: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
     let mut hkey: HKEY = ptr::null_mut();
     // SAFETY: Null-terminated UTF-16 subkey name and output handle pointer.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if status != ERROR_SUCCESS {
         return None;
     }
@@ -536,9 +534,8 @@ fn platform_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String>
         return Err("Windows DPAPI CryptProtectData failed".to_string());
     }
     // SAFETY: out_blob.pbData is valid for out_blob.cbData bytes until LocalFree.
-    let sealed = unsafe {
-        std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
-    };
+    let sealed =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
     // SAFETY: out_blob.pbData was allocated by CryptProtectData.
     unsafe {
         LocalFree(out_blob.pbData as _);
@@ -585,7 +582,10 @@ fn platform_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, Stri
     ent.zeroize();
 
     if ok == 0 || out_blob.pbData.is_null() {
-        return Err("Windows DPAPI CryptUnprotectData rejected sealed data (wrong device/user/passphrase)".to_string());
+        return Err(
+            "Windows DPAPI CryptUnprotectData rejected sealed data (wrong device/user/passphrase)"
+                .to_string(),
+        );
     }
     // SAFETY: out_blob.pbData is valid for out_blob.cbData bytes; zeroized before LocalFree.
     let plain = unsafe {
@@ -603,35 +603,208 @@ fn platform_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, Stri
 
 #[cfg(not(windows))]
 fn platform_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
-    let mid = detect_os_machine_id().unwrap_or_default();
-    let key = hmac_sha256_parts(mid.as_bytes(), &[b"eazyconnect-unix-seal", entropy]);
-    let mut nonce = [0u8; 24];
-    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
-    let ct = cubehash_core::primitives::aead_seal(&key, &nonce, b"eazy-seal", plaintext)
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(24 + ct.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    let key = account_wrapping_key(true)?;
+    seal_with_account_key(&key, plaintext, entropy)
 }
 
 #[cfg(not(windows))]
 fn platform_unprotect(ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
-    if ciphertext.len() < 24 + 16 {
-        return Err("sealed secret truncated".to_string());
+    let payload = parse_keyring_seal(ciphertext)?;
+    let key = account_wrapping_key(false)?;
+    open_with_account_key(&key, payload, entropy)
+}
+
+// Use an explicit format marker to reject legacy machine-ID seals before key lookup.
+#[cfg(any(not(windows), test))]
+const KEYRING_SEAL: &[u8] = b"eazyconnect-keyring-v1\0";
+
+#[cfg(any(not(windows), test))]
+fn parse_keyring_seal(ciphertext: &[u8]) -> Result<&[u8], String> {
+    let payload = ciphertext.strip_prefix(KEYRING_SEAL).ok_or_else(|| {
+        "unsupported or legacy machine-ID seal; preserve the original, recover vault data with the previous version and re-enroll with a new identity".to_string()
+    })?;
+    if payload.len() < 24 + 16 {
+        return Err("truncated keyring seal".to_string());
     }
-    let mid = detect_os_machine_id().unwrap_or_default();
-    let key = hmac_sha256_parts(mid.as_bytes(), &[b"eazyconnect-unix-seal", entropy]);
+    Ok(payload)
+}
+
+#[cfg(any(not(windows), test))]
+fn seal_with_account_key(
+    root: &[u8; 32],
+    plaintext: &[u8],
+    context: &[u8],
+) -> Result<Vec<u8>, String> {
+    let key = zeroize::Zeroizing::new(hmac_sha256_parts(root, &[KEYRING_SEAL, context]));
     let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(&ciphertext[..24]);
-    cubehash_core::primitives::aead_open(&key, &nonce, b"eazy-seal", &ciphertext[24..])
-        .map_err(|_| "failed to unseal host-bound secret".to_string())
+    getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+    let ciphertext = cubehash_core::primitives::aead_seal(&key, &nonce, KEYRING_SEAL, plaintext)
+        .map_err(|e| e.to_string())?;
+    Ok([KEYRING_SEAL, &nonce, &ciphertext].concat())
+}
+
+#[cfg(any(not(windows), test))]
+fn open_with_account_key(
+    root: &[u8; 32],
+    payload: &[u8],
+    context: &[u8],
+) -> Result<Vec<u8>, String> {
+    let key = zeroize::Zeroizing::new(hmac_sha256_parts(root, &[KEYRING_SEAL, context]));
+    let (nonce, ciphertext) = payload
+        .split_at_checked(24)
+        .ok_or("truncated keyring nonce")?;
+    cubehash_core::primitives::aead_open(
+        &key,
+        nonce.try_into().map_err(|_| "invalid nonce")?,
+        KEYRING_SEAL,
+        ciphertext,
+    )
+    .map_err(|_| "account key or secret context mismatch".to_string())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn account_wrapping_key(create: bool) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+
+    // A common lock and the matching keyring account serialize first use even
+    // when processes use different application config or identity directories.
+    let home = std::env::var_os("HOME").ok_or("HOME required for keyring storage")?;
+    let home = fs::canonicalize(home).map_err(|e| format!("unable to locate account home: {e}"))?;
+    let account = hex::encode(Sha256::digest(home.as_os_str().as_bytes()));
+    let _lock = PrivateFile::lock(&home.join(".eazyconnect").join("keyring-root"))
+        .map_err(|e| format!("failed to lock keyring initialization: {e}"))?;
+    let entry = keyring::Entry::new("eazyconnect.wrapping-key.v1", &account)
+        .map_err(|e| format!("OS keyring unavailable: {e}"))?;
+    match entry.get_secret() {
+        Ok(raw) => {
+            let raw = zeroize::Zeroizing::new(raw);
+            let key: [u8; 32] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| "invalid OS keyring key length")?;
+            Ok(zeroize::Zeroizing::new(key))
+        }
+        Err(keyring::Error::NoEntry) if create => {
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(key.as_mut()).map_err(|e| e.to_string())?;
+            entry
+                .set_secret(key.as_ref())
+                .map_err(|e| format!("cannot save OS keyring secret: {e}"))?;
+            Ok(key)
+        }
+        Err(e) => Err(format!("OS keyring secret unavailable: {e}")),
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn account_wrapping_key(_: bool) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    Err("no supported OS credential store on this platform".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cubehash_core::HardwareProvider;
+
+    #[test]
+    fn concurrent_identity_creation_preserves_one_key_and_all_peer_pins() {
+        let directory = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(4);
+        let records = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for index in 0..4 {
+                let dir = directory.path();
+                let barrier = &start;
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut identity =
+                        DeviceIdentity::load_or_create("shared", Some(dir), None).unwrap();
+                    let peer = format!("peer-{index}");
+                    let key = DeviceIdentity::ephemeral_csprng(&peer)
+                        .unwrap()
+                        .ed25519_pub();
+                    identity.verify_or_pin_peer(&peer, key).unwrap();
+                    (identity.ed25519_pub(), peer, key)
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let stored =
+            DeviceIdentity::load_or_create("shared", Some(directory.path()), None).unwrap();
+        for (identity, peer, key) in records {
+            assert_eq!(stored.ed25519_pub(), identity);
+            assert_eq!(stored.trusted_peer_key(&peer), Some(key));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(stored.keystore_path.unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn unix_seals_require_the_original_account_key_and_context() {
+        let secret = b"client key";
+        let root = [17; 32];
+        let sealed = seal_with_account_key(&root, secret, b"vault").unwrap();
+        let payload = parse_keyring_seal(&sealed).unwrap();
+        assert_eq!(
+            open_with_account_key(&root, payload, b"vault").unwrap(),
+            secret
+        );
+        assert!(open_with_account_key(&[42; 32], payload, b"vault").is_err());
+        assert!(open_with_account_key(&root, payload, b"identity").is_err());
+        assert!(parse_keyring_seal(KEYRING_SEAL).is_err());
+        assert!(parse_keyring_seal(&[0; 72]).unwrap_err().contains("legacy"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn legacy_identity_is_left_intact_for_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join(format!("{}.eazyconnect-id.json", hex::encode("legacy")));
+        let original = serde_json::to_vec(&KeystoreDiskFile {
+            version: 1,
+            client_id: "legacy".into(),
+            backend: "host-bound".into(),
+            ed25519_public_hex: hex::encode([0; 32]),
+            sealed_blob_hex: hex::encode([0; 72]),
+            trusted_peers: HashMap::new(),
+        })
+        .unwrap();
+        fs::write(&path, &original).unwrap();
+        let err = DeviceIdentity::load_or_create("legacy", Some(directory.path()), None)
+            .err()
+            .expect("legacy seal requires explicit recovery");
+        assert!(err.contains("legacy"));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
 
     #[test]
     fn test_dpapi_keystore_persistence_and_tofu_pins() {
@@ -657,13 +830,14 @@ mod tests {
             .expect("reload keystore");
         assert_eq!(id2.ed25519_pub(), pub1);
         assert_eq!(id2.hardware_provider().device_hw_id(), hw1);
-        assert!(id2.verify_or_pin_peer("peer-b", peer_a.ed25519_pub()).is_ok());
+        assert!(id2
+            .verify_or_pin_peer("peer-b", peer_a.ed25519_pub())
+            .is_ok());
         assert!(id2
             .verify_or_pin_peer("peer-b", peer_b.ed25519_pub())
             .is_err());
 
-        assert!(DeviceIdentity::load_or_create("node-alpha", Some(&dir), Some("wrong"))
-            .is_err());
+        assert!(DeviceIdentity::load_or_create("node-alpha", Some(&dir), Some("wrong")).is_err());
 
         let sealed = seal_local_secret("token-ctx", b"super-secret-bearer").unwrap();
         let unsealed = unseal_local_secret("token-ctx", &sealed).unwrap();

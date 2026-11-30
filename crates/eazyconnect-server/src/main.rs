@@ -20,6 +20,10 @@ async fn main() {
 }
 
 async fn run_cli(args: &[String]) -> Result<(), String> {
+    if args.len() == 1 && args[0] == "--version" {
+        println!("eazyconnect-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("service") {
         return handle_service_cmd(&args[1..]);
     }
@@ -319,6 +323,7 @@ fn print_help() {
         "EazyConnect Master Server v{}\n\
          Usage:\n\
          \teazyconnect-server [run] [OPTIONS]\n\
+         \teazyconnect-server --version\n\
          \teazyconnect-server service <install-task|uninstall-task> [--name <TaskName>] [OPTIONS]\n\
          \n\
          Options:\n\

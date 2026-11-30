@@ -2,6 +2,15 @@
 
 All notable changes to **EazyConnect** are documented in this file.
 
+## v0.4.0
+
+- Upgrade to CubeHash 1.0.3. Authenticate epoch changes, recover missing delivery acknowledgments, and bound WebSocket writes during a stalled connection.
+- Bind bearer tokens to the master and its TLS trust settings. Require independently verified TLS pins for discovered addresses.
+- Protect Linux and macOS client secrets with the OS credential store. Serialize key creation and publish key files atomically.
+- Add scheduled Windows master update staging and Dependabot dependency checks.
+
+Enter the verified master address and pin again when upgrading from 0.3.0. Update both clients before pairing them again. Read the [security notes](docs/security.md) before upgrading a non-Windows installation that uses a legacy key store.
+
 ## v0.3.0 — Network Console
 
 - Added the administrator network console with live master and relay status, searchable device inventory, and persistent device blocking.

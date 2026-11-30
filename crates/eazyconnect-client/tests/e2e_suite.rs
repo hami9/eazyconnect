@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cubehash_core::OsBoundHardwareProvider;
-use eazyconnect_client::{sync_folder_to_master, EazyNode, MasterHttpClient, NodeConnectOptions, NodeEvent};
+use eazyconnect_client::{load_bearer_token, sync_folder_to_master, EazyNode, MasterHttpClient, NodeConnectOptions, NodeEvent};
 use eazyconnect_core::{
     decrypt_file_from_vault, discover_masters, load_client_config, parse_sha256_pin_hex,
     save_client_config, ClientConfig, ClientTlsConfig, CreateUserRequest, EazyAppMessage,
@@ -93,9 +93,20 @@ where
 
 #[tokio::test]
 async fn test_relay_rejects_cross_version_pairing() {
+    assert_relay_rejects_mixed_pairing(None).await;
+    assert_relay_rejects_mixed_pairing(Some(
+        eazyconnect_core::protocol::CUBEHASH_PREVIOUS_RELAY_PROTOCOL,
+    )).await;
+}
+
+async fn assert_relay_rejects_mixed_pairing(previous_protocol: Option<&'static str>) {
     use eazyconnect_core::{parse_endpoint_url, relay_auth_challenge_sign_bytes, RelayFrame};
     use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue},
+        Message,
+    };
 
     let dir = TempTestDir::new("ezc_e2e_relay_version");
     let (srv, url, tls_cfg, _) =
@@ -110,9 +121,16 @@ async fn test_relay_rejects_cross_version_pairing() {
         .connect(endpoint.server_name, tcp)
         .await
         .unwrap();
+    let mut request = legacy_url.into_client_request().unwrap();
+    if let Some(protocol) = previous_protocol {
+        request.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
+    }
     let (mut legacy_socket, response) =
-        tokio_tungstenite::client_async(&legacy_url, tls).await.unwrap();
-    assert!(!response.headers().contains_key("sec-websocket-protocol"));
+        tokio_tungstenite::client_async(request, tls).await.unwrap();
+    assert_eq!(
+        response.headers().get(SEC_WEBSOCKET_PROTOCOL).map(|value| value.to_str().unwrap()),
+        previous_protocol,
+    );
     let challenge = legacy_socket.next().await.unwrap().unwrap();
     let RelayFrame::AuthChallenge { nonce } = serde_json::from_str(challenge.to_text().unwrap()).unwrap()
     else {
@@ -234,10 +252,34 @@ async fn test_tls_pinning_lan_discovery_and_enrollment_gate() {
     let admin_tok = client.login_password("admin", pw).await.unwrap();
     assert_eq!(admin_tok.role, "admin");
 
+    // The actual login client determines the issuer, even when settings are edited later.
+    let mut session = ClientConfig {
+        sealed_token_hex: Some(client.token_scope("desktop").seal(&admin_tok.token).unwrap()),
+        ..Default::default()
+    };
+    let other_url = format!("https://other.test:{}", srv.addr.port());
+    session.master = Some(other_url.clone());
+    let other = MasterHttpClient::new(&other_url, tls_cfg, false).unwrap();
+    assert!(load_bearer_token(&other, "desktop", &session).is_err());
+    assert!(load_bearer_token(&bad_client, "desktop", &session).is_err());
+    assert!(load_bearer_token(&client, "other-device", &session).is_err());
+    let stored_token = load_bearer_token(&client, "desktop", &session).unwrap();
+
+    // Relabeling a blob for another issuer is rejected by the OS seal itself.
+    let original = session.sealed_token_hex.as_deref().unwrap();
+    let (_, ciphertext) = original.rsplit_once('.').unwrap();
+    let envelope = other.token_scope("desktop").seal("other-token").unwrap();
+    let (other_label, _) = envelope.rsplit_once('.').unwrap();
+    session.sealed_token_hex = Some(format!("{other_label}.{ciphertext}"));
+    assert!(other.token_scope("desktop").load(&session).is_err());
+
+    session.sealed_token_hex = Some(eazyconnect_hw::seal_local_secret("desktop", b"old-token").unwrap());
+    assert!(client.token_scope("desktop").load(&session).unwrap().is_none());
+
     // Admin creates user 'hamed' and verifies password login.
     client
         .create_user(
-            &admin_tok.token,
+            &stored_token,
             &CreateUserRequest {
                 username: "hamed".to_string(),
                 password: "StrongPassword!123".to_string(),
@@ -412,10 +454,11 @@ async fn test_file_upload_incremental_sync_and_e2e_vault() {
         verify: true,
         ..Default::default()
     };
-    cfg.set_token("sync-node", &tok.token).unwrap();
+    let scope = client.token_scope("sync-node");
+    cfg.sealed_token_hex = Some(scope.seal(&tok.token).unwrap());
     save_client_config(&cfg, Some(&cfg_path)).unwrap();
     let reloaded = load_client_config(Some(&cfg_path)).unwrap();
-    assert_eq!(reloaded.load_token("sync-node").unwrap().unwrap(), tok.token);
+    assert_eq!(scope.load(&reloaded).unwrap().unwrap(), tok.token);
 
     // Prepare sample sync tree.
     let sync_root = dir.0.join("sync_folder");

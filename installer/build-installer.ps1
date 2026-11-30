@@ -66,6 +66,8 @@ foreach ($bin in @('eazyconnect-ui.exe', 'eazyconnect-client.exe', 'eazyconnect-
 }
 Copy-Item (Join-Path $RepoRoot 'Setup-EazyConnect.bat') (Join-Path $PortableDir 'Setup-EazyConnect.bat') -Force
 Copy-Item (Join-Path $PSScriptRoot 'EazyConnect-Setup.ps1') (Join-Path $PortableDir 'installer\EazyConnect-Setup.ps1') -Force
+Copy-Item (Join-Path $PSScriptRoot 'update-master.ps1') $PortableDir -Force
+Copy-Item (Join-Path $PSScriptRoot 'update-master.ps1') (Join-Path $PortableDir 'installer') -Force
 Copy-Item $IconPath (Join-Path $PortableDir 'installer\eazyconnect.ico') -Force
 $LogoPng = Join-Path $RepoRoot 'crates\eazyconnect-ui\assets\logo.png'
 if (Test-Path $LogoPng) {
