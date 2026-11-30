@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use tokio::sync::Mutex as TokioMutex;
 use crate::network::{NetworkPanel, NetworkTarget};
 use crate::state::{
     avatar_color_for, broadcast_discovery_target, compute_layout_metrics,
-    discovery_target_for_server, format_bytes, format_time_now, normalize_server_url, paint_avatar,
+    verified_discovery_url, format_bytes, format_time_now, normalize_server_url, paint_avatar,
     status_pill, AppScreen, ChatMessage, ConnectionState, FileAttachment, LayoutMetrics,
     OutgoingWork, PeerConversation, SettingsSection, TransferProgress, UiEvent,
 };
@@ -91,6 +92,8 @@ pub struct EazyUiApp {
 
     // Live Relay, Chat & CubeHash File Transfers
     active_node: Arc<TokioMutex<Option<EazyNode>>>,
+    connection_generation: Arc<AtomicU64>,
+    login_generation: u64,
     online_peers: Vec<PeerIdentity>,
     peer_search: String,
     selected_peer: Option<String>,
@@ -110,7 +113,10 @@ impl EazyUiApp {
         ctx: &egui::Context,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
-        let cfg = load_client_config(config_path.as_deref()).unwrap_or_default();
+        let cfg = load_client_config(config_path.as_deref()).unwrap_or_else(|_| ClientConfig {
+            verify: true,
+            ..Default::default()
+        });
         let theme_mode = ThemeMode::from_config(cfg.theme.as_deref());
         let font_size = 14.5_f32;
         apply_theme_to_ctx(ctx, theme_mode, font_size);
@@ -179,6 +185,8 @@ impl EazyUiApp {
             conn_state: ConnectionState::Disconnected,
             toast_notice: None,
             active_node: Arc::new(TokioMutex::new(None)),
+            connection_generation: Arc::new(AtomicU64::new(0)),
+            login_generation: 0,
             online_peers: Vec::new(),
             peer_search: String::new(),
             selected_peer: None,
@@ -302,6 +310,16 @@ impl EazyUiApp {
         });
     }
 
+    fn select_discovered_server(&mut self, server: &DiscoveredMaster, url: &str) {
+        match verified_discovery_url(server, url, &self.tls_pin_hex) {
+            Ok(url) => self.server_input = url.to_string(),
+            Err(error) => {
+                self.show_advanced_tls = true;
+                self.set_notice(error, true);
+            }
+        }
+    }
+
     fn spawn_auto_connect(&mut self, ctx: &egui::Context) {
         let normalized_url = normalize_server_url(&self.server_input, self.insecure_http);
         if normalized_url.is_empty() {
@@ -312,12 +330,14 @@ impl EazyUiApp {
         self.conn_state = ConnectionState::Connecting;
         self.toast_notice = None;
 
-        let mut cfg = self.current_cfg_snapshot();
+        let cfg = self.current_cfg_snapshot();
         let cid = resolve_client_id(Some(&self.client_id), &cfg);
         let ks = self.keystore_dir.clone();
+        let generation = Arc::clone(&self.connection_generation);
+        let attempt = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.login_generation += 1;
         let invite = (!self.invite_code.trim().is_empty())
             .then(|| self.invite_code.trim().to_string());
-        let existing_token = load_bearer_token(&cid, &cfg).ok();
         let allow_insecure = self.insecure_http;
         let auto_reconnect = self.auto_reconnect;
         let node_slot = Arc::clone(&self.active_node);
@@ -325,46 +345,16 @@ impl EazyUiApp {
         let ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            if let Some(old) = node_slot.lock().await.take() {
+            let mut slot = node_slot.lock().await;
+            if generation.load(Ordering::SeqCst) != attempt {
+                return;
+            }
+            if let Some(old) = slot.take() {
                 old.shutdown().await;
             }
+            drop(slot);
 
             let outcome = async {
-                if cfg.tls_pin_hex.as_deref().unwrap_or("").is_empty()
-                    && cfg.tls_ca_pem_path.as_deref().unwrap_or("").is_empty()
-                    && normalized_url.starts_with("https://")
-                {
-                    if let Some(unicast_disc) = discovery_target_for_server(&normalized_url) {
-                        if let Ok(found) =
-                            discover_masters(unicast_disc, Duration::from_millis(1100)).await
-                        {
-                            if let Some(m) = found
-                                .into_iter()
-                                .find(|m| m.signature_valid && m.tls_cert_sha256_hex.is_some())
-                            {
-                                cfg.tls_pin_hex = m.tls_cert_sha256_hex;
-                            }
-                        }
-                    }
-                    if cfg.tls_pin_hex.is_none() {
-                        if let Ok(found) = discover_masters(
-                            broadcast_discovery_target(),
-                            Duration::from_millis(1000),
-                        )
-                        .await
-                        {
-                            if let Some(m) = found.into_iter().find(|m| {
-                                m.signature_valid
-                                    && m.tls_cert_sha256_hex.is_some()
-                                    && (m.url == normalized_url
-                                        || m.alternate_urls.contains(&normalized_url))
-                            }) {
-                                cfg.tls_pin_hex = m.tls_cert_sha256_hex;
-                            }
-                        }
-                    }
-                }
-
                 let id = DeviceIdentity::load_or_create(&cid, ks.as_deref(), None)?;
                 let (client, url, tls_config) = build_http_client_from_cfg(
                     Some(&normalized_url),
@@ -374,6 +364,8 @@ impl EazyUiApp {
                     &cfg,
                 )?;
 
+                let token_scope = client.token_scope(&cid);
+                let existing_token = token_scope.load(&cfg)?;
                 let needs_device_token = match existing_token.as_deref() {
                     None => true,
                     Some(token) if cfg.role.as_deref() == Some("device") => client
@@ -384,7 +376,7 @@ impl EazyUiApp {
                 };
                 let new_token = if needs_device_token {
                     let tok = client.enroll_device(&id, invite.as_deref()).await?;
-                    Some((tok.token, tok.role))
+                    Some((token_scope.seal(&tok.token)?, tok.role))
                 } else {
                     None
                 };
@@ -404,7 +396,14 @@ impl EazyUiApp {
 
                 let mut rx = node.subscribe();
                 let peers = node.online_peers().await.unwrap_or_default();
-                *node_slot.lock().await = Some(node);
+                let mut slot = node_slot.lock().await;
+                if generation.load(Ordering::SeqCst) != attempt {
+                    drop(slot);
+                    node.shutdown().await;
+                    return Err("Connection superseded".to_string());
+                }
+                *slot = Some(node);
+                drop(slot);
 
                 let tx_ev = tx.clone();
                 let ctx_ev = ctx.clone();
@@ -413,7 +412,7 @@ impl EazyUiApp {
                         match rx.recv().await {
                             Ok(ev) => {
                                 let closed = matches!(ev, NodeEvent::Disconnected { .. });
-                                let _ = tx_ev.send(UiEvent::NodeEvent(ev));
+                                let _ = tx_ev.send(UiEvent::NodeEvent(attempt, ev));
                                 ctx_ev.request_repaint();
                                 if closed {
                                     break;
@@ -425,22 +424,21 @@ impl EazyUiApp {
                     }
                 });
 
-                Ok::<_, String>((url, cfg.tls_pin_hex, cid, new_token, peers))
+                Ok::<_, String>((new_token, peers))
             }
             .await;
 
             match outcome {
-                Ok((master_url, tls_pin_hex, client_id, token, peers)) => {
+                Ok((token, peers)) => {
                     let _ = tx.send(UiEvent::AutoConnectOk {
-                        master_url,
-                        tls_pin_hex,
-                        client_id,
-                        token,
+                        attempt,
+                        request_config: cfg,
+                        sealed_token: token,
                         peers,
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::AutoConnectFailed(friendly_connect_error(&err)));
+                    let _ = tx.send(UiEvent::AutoConnectFailed(attempt, friendly_connect_error(&err)));
                 }
             }
             ctx.request_repaint();
@@ -448,6 +446,9 @@ impl EazyUiApp {
     }
 
     fn spawn_disconnect(&mut self, ctx: &egui::Context, clear_session: bool) {
+        let generation = Arc::clone(&self.connection_generation);
+        let attempt = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.login_generation += 1;
         if clear_session {
             self.loaded_cfg.sealed_token_hex = None;
             let _ = save_client_config(&self.loaded_cfg, self.config_path.as_deref());
@@ -460,10 +461,14 @@ impl EazyUiApp {
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
-            if let Some(node) = node_slot.lock().await.take() {
+            let mut slot = node_slot.lock().await;
+            if generation.load(Ordering::SeqCst) != attempt {
+                return;
+            }
+            if let Some(node) = slot.take() {
                 node.shutdown().await;
             }
-            let _ = tx.send(UiEvent::DisconnectedCleanly);
+            let _ = tx.send(UiEvent::DisconnectedCleanly(attempt));
             ctx.request_repaint();
         });
     }
@@ -688,7 +693,7 @@ impl EazyUiApp {
             return;
         }
         let cfg = self.current_cfg_snapshot();
-        let (client, url, _) = match build_http_client_from_cfg(
+        let (client, _, _) = match build_http_client_from_cfg(
             cfg.master.as_deref(),
             cfg.tls_pin_hex.as_deref(),
             cfg.tls_ca_pem_path.as_deref().map(Path::new),
@@ -702,17 +707,24 @@ impl EazyUiApp {
             }
         };
         let user = self.login_username.trim().to_string();
+        let cid = resolve_client_id(Some(&self.client_id), &cfg);
         let pass = self.login_password.clone();
+        self.login_generation += 1;
+        let attempt = self.login_generation;
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
         self.rt.spawn(async move {
-            match client.login_password(&user, &pass).await {
-                Ok(tok) => {
+            let outcome = client.login_password(&user, &pass).await.and_then(|tok| {
+                Ok((tok.role, client.token_scope(&cid).seal(&tok.token)?))
+            });
+            match outcome {
+                Ok((role, sealed_token)) => {
                     let _ = tx.send(UiEvent::LoginOk {
+                        attempt,
                         username: user,
-                        role: tok.role,
-                        token: tok.token,
-                        master_url: url,
+                        role,
+                        sealed_token,
+                        request_config: cfg,
                     });
                 }
                 Err(e) => {
@@ -729,13 +741,6 @@ impl EazyUiApp {
     fn spawn_create_user(&mut self, ctx: &egui::Context) {
         let cfg = self.current_cfg_snapshot();
         let cid = resolve_client_id(Some(&self.client_id), &cfg);
-        let token = match load_bearer_token(&cid, &self.loaded_cfg) {
-            Ok(t) => t,
-            Err(e) => {
-                self.set_notice(e, true);
-                return;
-            }
-        };
         let (client, _, _) = match build_http_client_from_cfg(
             cfg.master.as_deref(),
             cfg.tls_pin_hex.as_deref(),
@@ -744,6 +749,13 @@ impl EazyUiApp {
             &cfg,
         ) {
             Ok(v) => v,
+            Err(e) => {
+                self.set_notice(e, true);
+                return;
+            }
+        };
+        let token = match load_bearer_token(&client, &cid, &cfg) {
+            Ok(t) => t,
             Err(e) => {
                 self.set_notice(e, true);
                 return;
@@ -800,48 +812,66 @@ impl EazyUiApp {
                     self.active_vpns = rep.vpn_adapters_detected;
                 }
                 UiEvent::AutoConnectOk {
-                    master_url,
-                    tls_pin_hex,
-                    client_id,
-                    token,
+                    attempt,
+                    request_config,
+                    sealed_token,
                     peers,
                 } => {
-                    self.server_input = master_url.clone();
-                    if let Some(ref pin) = tls_pin_hex {
-                        self.tls_pin_hex = pin.clone();
+                    if self.connection_generation.load(Ordering::SeqCst) != attempt {
+                        continue;
                     }
-                    self.loaded_cfg = self.current_cfg_snapshot();
-                    self.loaded_cfg.master = Some(master_url);
-                    self.loaded_cfg.tls_pin_hex = tls_pin_hex;
-                    self.loaded_cfg.client_id = Some(client_id.clone());
-                    if let Some((tok, role)) = token {
-                        self.loaded_cfg.role = Some(role);
-                        let _ = self.loaded_cfg.set_token(&client_id, &tok);
+                    let current = self.current_cfg_snapshot();
+                    if !same_connection(&current, &request_config) {
+                        self.spawn_disconnect(ctx, false);
+                        self.set_notice("Connection settings changed. Reconnect to use them.", true);
+                        continue;
                     }
-                    let _ = save_client_config(&self.loaded_cfg, self.config_path.as_deref());
-
+                    self.loaded_cfg = current;
+                    if self.loaded_cfg.sealed_token_hex == request_config.sealed_token_hex {
+                        if let Some((blob, role)) = sealed_token {
+                            self.loaded_cfg.role = Some(role);
+                            self.loaded_cfg.sealed_token_hex = Some(blob);
+                        }
+                    }
                     self.conn_state = ConnectionState::Online;
                     self.screen = AppScreen::Chat;
                     self.online_peers = peers;
                     self.toast_notice = None;
+                    if let Err(err) = save_client_config(&self.loaded_cfg, self.config_path.as_deref()) {
+                        self.set_notice(format!("Could not save session: {err}"), true);
+                    }
                 }
-                UiEvent::AutoConnectFailed(msg) => {
+                UiEvent::AutoConnectFailed(attempt, msg) => {
+                    if self.connection_generation.load(Ordering::SeqCst) != attempt {
+                        continue;
+                    }
                     self.conn_state = ConnectionState::Disconnected;
                     self.set_notice(msg, true);
                 }
                 UiEvent::LoginOk {
+                    attempt,
                     username,
                     role,
-                    token,
-                    master_url,
+                    sealed_token,
+                    request_config,
                 } => {
-                    let cid = resolve_client_id(Some(&self.client_id), &self.loaded_cfg);
-                    self.loaded_cfg.master = Some(master_url);
+                    let current = self.current_cfg_snapshot();
+                    if self.login_generation != attempt {
+                        continue;
+                    }
+                    if !same_connection(&current, &request_config) || current.username != request_config.username {
+                        self.set_notice("Connection settings changed. Please sign in again.", true);
+                        continue;
+                    }
+                    self.loaded_cfg = current;
                     self.loaded_cfg.username = Some(username.clone());
                     self.loaded_cfg.role = Some(role);
                     self.login_password.clear();
-                    let _ = self.loaded_cfg.set_token(&cid, &token);
-                    let _ = save_client_config(&self.loaded_cfg, self.config_path.as_deref());
+                    self.loaded_cfg.sealed_token_hex = Some(sealed_token);
+                    if let Err(err) = save_client_config(&self.loaded_cfg, self.config_path.as_deref()) {
+                        self.set_notice(format!("Could not save session: {err}"), true);
+                        continue;
+                    }
                     self.set_notice(format!("Signed in as '{username}'."), false);
                 }
                 UiEvent::UserCreated(msg) => {
@@ -887,12 +917,19 @@ impl EazyUiApp {
                     self.active_transfer = None;
                     self.set_notice(msg, is_error);
                 }
-                UiEvent::DisconnectedCleanly => {
+                UiEvent::DisconnectedCleanly(attempt) => {
+                    if self.connection_generation.load(Ordering::SeqCst) != attempt {
+                        continue;
+                    }
                     self.conn_state = ConnectionState::Disconnected;
                     self.online_peers.clear();
                     self.active_transfer = None;
                 }
-                UiEvent::NodeEvent(nev) => self.handle_node_event(ctx, nev),
+                UiEvent::NodeEvent(attempt, ev) => {
+                    if self.connection_generation.load(Ordering::SeqCst) == attempt {
+                        self.handle_node_event(ctx, ev);
+                    }
+                }
             }
         }
     }
@@ -1045,6 +1082,10 @@ impl EazyUiApp {
             NodeEvent::RelayError { code, detail, peer } => {
                 if let Some(p) = peer {
                     if let Some(conv) = self.conversations.get_mut(&p) {
+                        if code == "session_reset" {
+                            conv.paired = false;
+                            conv.safety_code = None;
+                        }
                         conv.pairing_in_flight = false;
                     }
                 }
@@ -1119,8 +1160,7 @@ impl EazyUiApp {
                             ui.colored_label(pal.online, "●");
                             ui.label(RichText::new(&srv.url).strong().color(pal.text_primary));
                             if secondary_btn(ui, pal, "Select", 34.0).clicked() {
-                                self.server_input = srv.url.clone();
-                                self.tls_pin_hex = srv.tls_cert_sha256_hex.unwrap_or_default();
+                                self.select_discovered_server(&srv, &srv.url);
                             }
                         });
                     });
@@ -1142,6 +1182,14 @@ impl EazyUiApp {
             "Display name",
             &mut self.display_name,
             "Shown to your peers",
+            false,
+        );
+        ui.add_space(8.0);
+        field(
+            ui,
+            "TLS fingerprint (self-signed servers)",
+            &mut self.tls_pin_hex,
+            "SHA-256 from the master console",
             false,
         );
         ui.add_space(8.0);
@@ -2400,17 +2448,11 @@ impl EazyUiApp {
                     ui.colored_label(pal.online, "●");
                     ui.label(&m.url);
                     if secondary_btn(ui, pal, "Use", 26.0).clicked() {
-                        self.server_input = m.url;
-                        if let Some(ref pin) = m.tls_cert_sha256_hex {
-                            self.tls_pin_hex = pin.clone();
-                        }
+                        self.select_discovered_server(&m, &m.url);
                     }
-                    for alt in m.alternate_urls {
+                    for alt in &m.alternate_urls {
                         if secondary_btn(ui, pal, &format!("Use {alt}"), 26.0).clicked() {
-                            self.server_input = alt;
-                            if let Some(ref pin) = m.tls_cert_sha256_hex {
-                                self.tls_pin_hex = pin.clone();
-                            }
+                            self.select_discovered_server(&m, alt);
                         }
                     }
                 });
@@ -2443,7 +2485,7 @@ impl EazyUiApp {
                             ui.label("TLS Fingerprint Pin:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.tls_pin_hex)
-                                    .hint_text("Auto-fetched via discovery")
+                                    .hint_text("SHA-256 from the master console")
                                     .desired_width(adv_w),
                             );
                             ui.end_row();
@@ -2491,6 +2533,7 @@ impl eframe::App for EazyUiApp {
         let metrics = compute_layout_metrics(ctx.content_rect().width());
         self.network.set_target(NetworkTarget {
             url: normalize_server_url(&self.server_input, self.insecure_http),
+            trusted_pin: self.tls_pin_hex.trim().to_owned(),
             ca: (!self.tls_ca_pem_path.trim().is_empty())
                 .then(|| PathBuf::from(self.tls_ca_pem_path.trim())),
             allow_http: self.insecure_http,
@@ -2519,12 +2562,20 @@ impl eframe::App for EazyUiApp {
     }
 }
 
+fn same_connection(current: &ClientConfig, request: &ClientConfig) -> bool {
+    current.master == request.master
+        && current.client_id == request.client_id
+        && current.tls_pin_hex == request.tls_pin_hex
+        && current.tls_ca_pem_path == request.tls_ca_pem_path
+        && current.verify == request.verify
+}
+
 fn friendly_connect_error(raw: &str) -> String {
     if raw.contains("os error 10013") {
         "Local connection blocked by firewall (enable 'Allow LAN Traffic' in your VPN app or use localhost / VPN IP)."
             .to_string()
     } else if raw.contains("certificate") || raw.contains("UnknownIssuer") {
-        "Server certificate check failed — try clicking 'Scan Nearby Servers' or entering the server fingerprint in Settings -> Connection."
+        "Server certificate check failed. Verify the address and obtain the TLS fingerprint from your master administrator."
             .to_string()
     } else if raw.contains("invite") {
         "This workspace requires a valid Invite Code.".to_string()

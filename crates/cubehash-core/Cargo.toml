@@ -1,6 +1,6 @@
 [package]
 name = "cubehash-core"
-version = "1.0.2"
+version = "1.0.3"
 edition.workspace = true
 license.workspace = true
 authors = ["CubeHash Authors"]
@@ -8,6 +8,7 @@ description = "General-purpose hierarchical, self-healing, hardware-bound cellul
 
 [dependencies]
 blake2 = "0.11"
+chacha20 = { version = "0.10", features = ["xchacha"] }
 chacha20poly1305 = "0.11"
 getrandom = "0.4"
 hkdf = "0.13"
@@ -22,3 +23,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

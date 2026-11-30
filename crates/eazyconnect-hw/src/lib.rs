@@ -1,7 +1,9 @@
 pub mod keystore;
 pub mod peripherals;
+mod private_file;
 pub mod system;
 
+pub use private_file::PrivateFile;
 pub use keystore::{
     detect_os_machine_id, detect_tpm_cng, seal_local_secret, unseal_local_secret, validate_id,
     DeviceIdentity,

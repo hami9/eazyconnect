@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use cubehash_core::{DuplexCubeSession, HoneyProfile, MeshAuditStats, ReceiveOutcome};
+use cubehash_core::{DeliveryAck, DuplexCubeSession, EpochHop, HoneyProfile, MeshAuditStats, ReceiveOutcome, WirePacket};
 use eazyconnect_core::protocol::CUBEHASH_RELAY_PROTOCOL;
 use eazyconnect_core::{
     connect_tcp_keepalive, decode_app_payload, encode_app_payload, epoch_hop_sign_bytes,
@@ -18,7 +18,7 @@ use eazyconnect_hw::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, error::ProtocolError,
@@ -28,8 +28,11 @@ use tokio_tungstenite::tungstenite::{
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const DELIVERY_RETRY_INTERVAL: Duration = Duration::from_secs(20);
+const MAX_DELIVERY_RETRIES: u8 = 3;
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send {}
@@ -142,8 +145,16 @@ struct PendingAppSend {
 }
 
 struct InflightAppSend {
-    msg_id: String,
+    frame: RelayFrame,
+    retries: u8,
+    last_attempt: tokio::time::Instant,
     done_tx: oneshot::Sender<Result<String, String>>,
+}
+
+struct ReceivedPacket {
+    msg_id: String,
+    packet: WirePacket,
+    ack: DeliveryAck,
 }
 
 struct PeerSessionEntry {
@@ -151,6 +162,7 @@ struct PeerSessionEntry {
     safety_fingerprint: String,
     session: DuplexCubeSession,
     inflight: Option<InflightAppSend>,
+    last_received: Option<ReceivedPacket>,
     outbound_queue: VecDeque<PendingAppSend>,
 }
 
@@ -246,7 +258,7 @@ async fn connect_and_register_ws(
     .map_err(|_| format!("WebSocket upgrade timed out on {ws_url}"))?
     .map_err(|e| match e {
         WsError::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => {
-            "Update the master server to a build with CubeHash 1.0.2.".to_string()
+            "Update the master server to a build with CubeHash 1.0.3.".to_string()
         }
         _ => format!("WebSocket upgrade failed on {ws_url}: {e}"),
     })?;
@@ -280,9 +292,9 @@ async fn connect_and_register_ws(
         signature: identity.sign(&sig_msg),
     };
     let reg_txt = serde_json::to_string(&reg).map_err(|e| e.to_string())?;
-    ws_stream
-        .send(WsMessage::Text(reg_txt.into()))
+    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_stream.send(WsMessage::Text(reg_txt.into())))
         .await
+        .map_err(|_| "timed out sending relay RegisterAuth".to_string())?
         .map_err(|e| format!("failed to send RegisterAuth: {e}"))?;
 
     let initial_peers = loop {
@@ -600,14 +612,56 @@ struct ActorState {
     self_cmd_tx: mpsc::UnboundedSender<NodeCommand>,
 }
 
-fn rollback_inflight_sends(state: &mut ActorState, reason: &str) {
-    for sess in state.sessions.values_mut() {
-        if let Some(inflight) = sess.inflight.take() {
-            let _ = sess.session.rollback_outbound();
-            let _ = inflight.done_tx.send(Err(format!(
-                "relay transport interrupted before DeliveryAck ({reason})"
-            )));
+fn reset_ambiguous_session(state: &mut ActorState, peer: &str, reason: &str) {
+    let Some(mut session) = state.sessions.remove(peer) else { return };
+    let detail = format!("delivery unconfirmed ({reason}); pair with '{peer}' again");
+    if let Some(inflight) = session.inflight.take() {
+        let _ = inflight.done_tx.send(Err(detail.clone()));
+    }
+    for queued in session.outbound_queue {
+        let _ = queued.done_tx.send(Err(format!("message not sent; pair with '{peer}' again")));
+    }
+    let _ = state.events_tx.send(NodeEvent::RelayError {
+        code: "session_reset".to_string(),
+        detail,
+        peer: Some(peer.to_string()),
+    });
+}
+
+fn reset_disconnected_sends(state: &mut ActorState, reason: &str) {
+    let peers: Vec<_> = state.sessions.iter()
+        .filter(|(_, session)| session.inflight.is_some())
+        .map(|(peer, _)| peer.clone())
+        .collect();
+    for peer in peers {
+        reset_ambiguous_session(state, &peer, reason);
+    }
+}
+
+async fn retry_inflight_sends(
+    state: &mut ActorState,
+    ws_sink: &mut RelayWriter,
+    reconnected: bool,
+) {
+    let mut expired = Vec::new();
+    for (peer, session) in &mut state.sessions {
+        let Some(inflight) = &mut session.inflight else { continue };
+        if !reconnected && inflight.last_attempt.elapsed() < DELIVERY_RETRY_INTERVAL {
+            continue;
         }
+        if inflight.retries >= MAX_DELIVERY_RETRIES {
+            expired.push(peer.clone());
+            continue;
+        }
+        // The receiver may already have committed. Only retransmit the exact original packet.
+        inflight.retries += 1;
+        inflight.last_attempt = tokio::time::Instant::now();
+        if send_relay_frame(ws_sink, &inflight.frame).await.is_err() {
+            break;
+        }
+    }
+    for peer in expired {
+        reset_ambiguous_session(state, &peer, "acknowledgment timeout");
     }
 }
 
@@ -686,32 +740,40 @@ async fn run_node_actor(
 
     'outer: loop {
         let (ws_sink, mut ws_rx) = ws_stream.split();
-        let ws_sink = Arc::new(Mutex::new(ws_sink));
+        let mut ws_sink = RelayWriter::new(ws_sink);
         let mut heartbeat = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
         let mut last_rx = tokio::time::Instant::now();
 
+        retry_inflight_sends(&mut state, &mut ws_sink, true).await;
         let peer_ids: Vec<String> = state.sessions.keys().cloned().collect();
         for pid in peer_ids {
-            pump_outbound_for_peer(&mut state, &ws_sink, &pid).await;
+            if ws_sink.failed {
+                break;
+            }
+            pump_outbound_for_peer(&mut state, &mut ws_sink, &pid).await;
         }
 
         let disconnect_reason = loop {
+            if ws_sink.failed {
+                break "relay WebSocket write failed".to_string();
+            }
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else { break 'outer; };
                     if matches!(cmd, NodeCommand::Shutdown) {
-                        let _ = ws_sink.lock().await.close().await;
+                        let _ = ws_sink.send(WsMessage::Close(None), WS_WRITE_TIMEOUT).await;
                         break 'outer;
                     }
-                    handle_command(&mut state, &ws_sink, cmd).await;
+                    handle_command(&mut state, &mut ws_sink, cmd).await;
                 }
                 _ = heartbeat.tick() => {
                     if last_rx.elapsed() > WS_IDLE_TIMEOUT {
                         break "WebSocket keepalive expired".to_string();
                     }
-                    if ws_sink.lock().await.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                    retry_inflight_sends(&mut state, &mut ws_sink, false).await;
+                    if ws_sink.send(WsMessage::Ping(Vec::new().into()), WS_WRITE_TIMEOUT).await.is_err() {
                         break "WebSocket ping send failed".to_string();
                     }
                 }
@@ -720,7 +782,7 @@ async fn run_node_actor(
                         Some(Ok(WsMessage::Text(txt))) => {
                             last_rx = tokio::time::Instant::now();
                             match serde_json::from_str::<RelayFrame>(&txt) {
-                                Ok(frame) => handle_incoming_frame(&mut state, &ws_sink, frame).await,
+                                Ok(frame) => handle_incoming_frame(&mut state, &mut ws_sink, frame).await,
                                 Err(e) => {
                                     let _ = state.events_tx.send(NodeEvent::RelayError {
                                         code: "bad_frame".to_string(),
@@ -732,7 +794,7 @@ async fn run_node_actor(
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
                             last_rx = tokio::time::Instant::now();
-                            let _ = ws_sink.lock().await.send(WsMessage::Pong(payload)).await;
+                            let _ = ws_sink.send(WsMessage::Pong(payload), WS_WRITE_TIMEOUT).await;
                         }
                         Some(Ok(WsMessage::Pong(_))) => {
                             last_rx = tokio::time::Instant::now();
@@ -753,17 +815,26 @@ async fn run_node_actor(
                 }
             }
         };
+        drop(ws_sink);
+        drop(ws_rx);
 
-        rollback_inflight_sends(&mut state, &disconnect_reason);
         if !opts.auto_reconnect {
+            reset_disconnected_sends(&mut state, &disconnect_reason);
             let _ = state.events_tx.send(NodeEvent::Disconnected {
                 reason: disconnect_reason,
             });
             break;
         }
 
+        let mut expiry = state.sessions.values().any(|session| session.inflight.is_some()).then(|| {
+            tokio::time::Instant::now() + DELIVERY_RETRY_INTERVAL * u32::from(MAX_DELIVERY_RETRIES + 1)
+        });
         let mut attempt: u32 = 1;
         loop {
+            if expiry.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                reset_disconnected_sends(&mut state, "relay unavailable");
+                expiry = None;
+            }
             let _ = state.events_tx.send(NodeEvent::Reconnecting {
                 reason: disconnect_reason.clone(),
                 attempt,
@@ -796,7 +867,14 @@ async fn run_node_actor(
                 }
             }
 
-            let connect_fut = connect_and_register_ws(&state.identity, &opts);
+            let connect_fut = async {
+                let connect = connect_and_register_ws(&state.identity, &opts);
+                match expiry {
+                    Some(deadline) => tokio::time::timeout_at(deadline, connect).await
+                        .map_err(|_| "delivery recovery window expired".to_string())?,
+                    None => connect.await,
+                }
+            };
             tokio::pin!(connect_fut);
             let res = loop {
                 tokio::select! {
@@ -839,7 +917,7 @@ async fn run_node_actor(
 
 async fn handle_command(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     cmd: NodeCommand,
 ) {
     match cmd {
@@ -895,7 +973,7 @@ async fn handle_command(
 
 async fn do_send_pair_offer(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     peer_id: &str,
     profile: EazyMeshProfile,
     psk: Vec<u8>,
@@ -953,7 +1031,7 @@ async fn do_send_pair_offer(
 
 async fn do_accept_pair_offer(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     pair_id: &str,
     psk: Vec<u8>,
 ) -> Result<PairedResult, String> {
@@ -973,7 +1051,7 @@ async fn do_accept_pair_offer(
     let (my_eph_secret, my_eph_pub) = gen_x25519_keypair()?;
     let (my_rx_secret, my_rx_pub) = gen_x25519_keypair()?;
 
-    let mut shared_ecdh = x25519_dh(&my_eph_secret, &offer.peer_eph_pub);
+    let shared_ecdh = x25519_dh(&my_eph_secret, &offer.peer_eph_pub)?;
     let my_ed = state.identity.ed25519_pub();
     let my_id = state.identity.client_id().to_string();
 
@@ -1008,7 +1086,6 @@ async fn do_accept_pair_offer(
         state.identity.hardware_provider(),
     )
     .map_err(|e| e.to_string())?;
-    shared_ecdh.zeroize();
 
     let accept_frame = RelayFrame::PairAccept {
         from: my_id,
@@ -1030,6 +1107,7 @@ async fn do_accept_pair_offer(
             safety_fingerprint: safety_fingerprint.clone(),
             session: derived.session,
             inflight: None,
+            last_received: None,
             outbound_queue: VecDeque::new(),
         },
     );
@@ -1049,7 +1127,7 @@ async fn do_accept_pair_offer(
 
 async fn pump_outbound_for_peer(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     peer_id: &str,
 ) {
     loop {
@@ -1083,7 +1161,9 @@ async fn pump_outbound_for_peer(
         let msg_id = match random_hex_16() {
             Ok(id) => id,
             Err(e) => {
-                let _ = sess.session.rollback_outbound();
+                if sess.session.rollback_outbound().is_ok() {
+                    sess.session.tx.discard_unresolved();
+                }
                 let _ = next_item.done_tx.send(Err(e));
                 continue;
             }
@@ -1092,27 +1172,25 @@ async fn pump_outbound_for_peer(
         let frame = RelayFrame::EncryptedPacket {
             from: state.identity.client_id().to_string(),
             to: peer_id.to_string(),
-            msg_id: msg_id.clone(),
+            msg_id,
             packet,
         };
 
-        if let Err(e) = send_relay_frame(ws_sink, &frame).await {
-            let _ = sess.session.rollback_outbound();
-            let _ = next_item.done_tx.send(Err(e));
-            continue;
-        }
-
-        sess.inflight = Some(InflightAppSend {
-            msg_id,
+        // A socket write error can occur after the peer received the bytes.
+        let inflight = sess.inflight.insert(InflightAppSend {
+            frame,
+            retries: 0,
+            last_attempt: tokio::time::Instant::now(),
             done_tx: next_item.done_tx,
         });
+        let _ = send_relay_frame(ws_sink, &inflight.frame).await;
         return;
     }
 }
 
 async fn do_send_tampered_probe(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     peer_id: &str,
 ) -> Result<(), String> {
     let sess = state
@@ -1131,7 +1209,8 @@ async fn do_send_tampered_probe(
         .begin_send_message(state.identity.hardware_provider(), &padded)
         .map_err(|e| e.to_string())?;
     // Immediately roll back sender TX so sender stays clean while the forged copy tests peer zero-oracle!
-    let _ = sess.session.rollback_outbound();
+    sess.session.rollback_outbound().map_err(|e| e.to_string())?;
+    sess.session.tx.discard_unresolved();
     forged.packet_mac[0] ^= 0x5A;
 
     let frame = RelayFrame::EncryptedPacket {
@@ -1145,21 +1224,21 @@ async fn do_send_tampered_probe(
 
 async fn do_hop_epoch(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     peer_id: &str,
 ) -> Result<u64, String> {
     let sess = state
         .sessions
         .get_mut(peer_id)
         .ok_or_else(|| format!("no paired session for '{peer_id}'"))?;
-    let (new_epoch, epoch_eph_pub) = sess
+    let EpochHop { epoch: new_epoch, eph_pub: epoch_eph_pub, hop_mac } = sess
         .session
         .hop_epoch_tx_ratchet(state.identity.hardware_provider())
         .map_err(|e| e.to_string())?;
 
     let from = state.identity.client_id().to_string();
     let sender_ed = state.identity.ed25519_pub();
-    let sig_msg = epoch_hop_sign_bytes(&from, peer_id, new_epoch, &epoch_eph_pub, &sender_ed);
+    let sig_msg = epoch_hop_sign_bytes(&from, peer_id, new_epoch, &epoch_eph_pub, Some(&hop_mac), &sender_ed);
     let signature = state.identity.sign(&sig_msg);
 
     let frame = RelayFrame::EpochHopNotice {
@@ -1167,16 +1246,20 @@ async fn do_hop_epoch(
         to: peer_id.to_string(),
         new_epoch,
         epoch_eph_pub,
+        epoch_hop_mac: Some(hop_mac),
         sender_ed25519_pub: sender_ed,
         signature,
     };
-    send_relay_frame(ws_sink, &frame).await?;
+    if let Err(error) = send_relay_frame(ws_sink, &frame).await {
+        reset_ambiguous_session(state, peer_id, "epoch hop interrupted");
+        return Err(error);
+    }
     Ok(new_epoch)
 }
 
 async fn handle_incoming_frame(
     state: &mut ActorState,
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
+    ws_sink: &mut RelayWriter,
     frame: RelayFrame,
 ) {
     match frame {
@@ -1290,7 +1373,17 @@ async fn handle_incoming_frame(
                 return;
             }
 
-            let mut shared_ecdh = x25519_dh(&offer.eph_secret, &eph_pub);
+            let shared_ecdh = match x25519_dh(&offer.eph_secret, &eph_pub) {
+                Ok(shared) => shared,
+                Err(detail) => {
+                    let _ = state.events_tx.send(NodeEvent::RelayError {
+                        code: "pair_derive_failed".to_string(),
+                        detail,
+                        peer: Some(from),
+                    });
+                    return;
+                }
+            };
             let my_id = state.identity.client_id().to_string();
             let my_ed = state.identity.ed25519_pub();
 
@@ -1313,7 +1406,6 @@ async fn handle_incoming_frame(
                 },
                 state.identity.hardware_provider(),
             );
-            shared_ecdh.zeroize();
 
             match derived {
                 Ok(d) => {
@@ -1326,6 +1418,7 @@ async fn handle_incoming_frame(
                             safety_fingerprint: fp.clone(),
                             session: d.session,
                             inflight: None,
+                            last_received: None,
                             outbound_queue: VecDeque::new(),
                         },
                     );
@@ -1356,6 +1449,18 @@ async fn handle_incoming_frame(
             let Some(sess) = state.sessions.get_mut(&from) else {
                 return;
             };
+            if let Some(previous) = &sess.last_received {
+                if previous.msg_id == msg_id && previous.packet == packet {
+                    let ack_frame = RelayFrame::AckFrame {
+                        from: state.identity.client_id().to_string(),
+                        to: from,
+                        msg_id,
+                        ack: previous.ack.clone(),
+                    };
+                    let _ = send_relay_frame(ws_sink, &ack_frame).await;
+                    return;
+                }
+            }
             match sess.session.decrypt_zero_oracle(
                 state.identity.hardware_provider(),
                 &packet,
@@ -1366,6 +1471,11 @@ async fn handle_incoming_frame(
                     ack,
                     healed_bits,
                 } => {
+                    sess.last_received = Some(ReceivedPacket {
+                        msg_id: msg_id.clone(),
+                        packet,
+                        ack: ack.clone(),
+                    });
                     let ack_frame = RelayFrame::AckFrame {
                         from: state.identity.client_id().to_string(),
                         to: from.clone(),
@@ -1409,18 +1519,14 @@ async fn handle_incoming_frame(
                 return;
             }
             if let Some(sess) = state.sessions.get_mut(&from) {
-                let commit_res = sess
-                    .session
-                    .commit_ack(state.identity.hardware_provider(), &ack)
-                    .map_err(|e| e.to_string());
+                if !matches!(sess.inflight.as_ref().map(|i| &i.frame),
+                    Some(RelayFrame::EncryptedPacket {msg_id: pending_id, ..}) if pending_id == &msg_id)
+                    || sess.session.commit_ack(state.identity.hardware_provider(), &ack).is_err()
+                {
+                    return;
+                }
                 if let Some(inflight) = sess.inflight.take() {
-                    if inflight.msg_id == msg_id {
-                        let _ = inflight.done_tx.send(commit_res.map(|_| msg_id.clone()));
-                    } else {
-                        let _ = inflight
-                            .done_tx
-                            .send(Err("mismatched DeliveryAck msg_id".to_string()));
-                    }
+                    let _ = inflight.done_tx.send(Ok(msg_id.clone()));
                 }
                 let _ = state.events_tx.send(NodeEvent::DeliveryAcked { from: from.clone(), msg_id });
                 pump_outbound_for_peer(state, ws_sink, &from).await;
@@ -1431,6 +1537,7 @@ async fn handle_incoming_frame(
             to,
             new_epoch,
             epoch_eph_pub,
+            epoch_hop_mac,
             sender_ed25519_pub,
             signature,
         } => {
@@ -1443,14 +1550,19 @@ async fn handle_incoming_frame(
             if sess.peer_ed25519_pub != sender_ed25519_pub {
                 return;
             }
-            let sig_msg =
-                epoch_hop_sign_bytes(&from, &to, new_epoch, &epoch_eph_pub, &sender_ed25519_pub);
+            let Some(hop_mac) = epoch_hop_mac else { return };
+            let sig_msg = epoch_hop_sign_bytes(
+                &from, &to, new_epoch, &epoch_eph_pub, Some(&hop_mac), &sender_ed25519_pub,
+            );
             if !DeviceIdentity::verify_signature(&sender_ed25519_pub, &sig_msg, &signature) {
                 return;
             }
             if sess
                 .session
-                .hop_epoch_rx_ratchet(state.identity.hardware_provider(), new_epoch, epoch_eph_pub)
+                .hop_epoch_rx_ratchet(
+                    state.identity.hardware_provider(),
+                    &EpochHop { epoch: new_epoch, eph_pub: epoch_eph_pub, hop_mac },
+                )
                 .is_ok()
             {
                 let _ = state
@@ -1463,14 +1575,8 @@ async fn handle_incoming_frame(
                 if code == "cubehash_version_mismatch" {
                     state.outbound_offers.retain(|_, offer| &offer.peer_id != p);
                 }
-                if let Some(sess) = state.sessions.get_mut(p) {
-                    if sess.session.tx.has_pending_outbound() {
-                        let _ = sess.session.rollback_outbound();
-                    }
-                    if let Some(inflight) = sess.inflight.take() {
-                        let _ = inflight.done_tx.send(Err(format!("{code}: {detail}")));
-                    }
-                    pump_outbound_for_peer(state, ws_sink, p).await;
+                if state.sessions.get(p).is_some_and(|s| s.inflight.is_some()) {
+                    reset_ambiguous_session(state, p, &detail);
                 }
             }
             let _ = state
@@ -1547,17 +1653,39 @@ fn maybe_dispatch_hardware_request(state: &ActorState, from: &str, msg: &EazyApp
     }
 }
 
-async fn send_relay_frame(
-    ws_sink: &Arc<Mutex<futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<BoxedStream>, WsMessage>>>,
-    frame: &RelayFrame,
-) -> Result<(), String> {
+type RelaySink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<BoxedStream>,
+    WsMessage,
+>;
+
+struct RelayWriter {
+    sink: RelaySink,
+    failed: bool,
+}
+
+impl RelayWriter {
+    fn new(sink: RelaySink) -> Self {
+        Self { sink, failed: false }
+    }
+
+    async fn send(&mut self, msg: WsMessage, timeout: Duration) -> Result<(), String> {
+        if self.failed {
+            return Err("relay WebSocket write previously failed".into());
+        }
+        // An interrupted write may already have sent part of the frame.
+        // Discard this socket after any failure so a retry uses a fresh relay connection.
+        let result = tokio::time::timeout(timeout, self.sink.send(msg))
+            .await
+            .map_err(|_| "relay WebSocket write timed out".to_string())
+            .and_then(|result| result.map_err(|err| format!("failed to send WS frame: {err}")));
+        self.failed = result.is_err();
+        result
+    }
+}
+
+async fn send_relay_frame(ws_sink: &mut RelayWriter, frame: &RelayFrame) -> Result<(), String> {
     let txt = serde_json::to_string(frame).map_err(|e| e.to_string())?;
-    ws_sink
-        .lock()
-        .await
-        .send(WsMessage::Text(txt.into()))
-        .await
-        .map_err(|e| format!("failed to send WS frame: {e}"))
+    ws_sink.send(WsMessage::Text(txt.into()), WS_WRITE_TIMEOUT).await
 }
 
 fn normalize_ws_url(raw: &str) -> Result<String, String> {
@@ -1592,8 +1720,153 @@ fn gen_x25519_keypair() -> Result<([u8; 32], [u8; 32]), String> {
     Ok((secret.to_bytes(), pub_key.to_bytes()))
 }
 
-fn x25519_dh(my_secret: &[u8; 32], peer_pub: &[u8; 32]) -> [u8; 32] {
+fn x25519_dh(my_secret: &[u8; 32], peer_pub: &[u8; 32]) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     let sec = StaticSecret::from(*my_secret);
     let pk = PublicKey::from(*peer_pub);
-    sec.diffie_hellman(&pk).to_bytes()
+    let shared = sec.diffie_hellman(&pk);
+    if !shared.was_contributory() {
+        return Err("invalid peer X25519 key in pair handshake".to_string());
+    }
+    Ok(zeroize::Zeroizing::new(shared.to_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    fn actor(id: &str) -> ActorState {
+        ActorState {
+            identity: DeviceIdentity::ephemeral_csprng(id).unwrap(),
+            online_peers: vec![],
+            outbound_offers: HashMap::new(),
+            inbound_offers: HashMap::new(),
+            sessions: HashMap::new(),
+            serial_bridges: HashMap::new(),
+            allow_remote_serial_os_fallback: false,
+            allow_remote_hw_probe: false,
+            events_tx: broadcast::channel(16).0,
+            self_cmd_tx: mpsc::unbounded_channel().0,
+        }
+    }
+
+    async fn next_frame(relay: &mut WebSocketStream<tokio::io::DuplexStream>) -> RelayFrame {
+        let frame = tokio::time::timeout(Duration::from_secs(3), relay.next())
+            .await.unwrap().unwrap().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn relay_connection() -> (
+        RelayWriter,
+        WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        let (client, relay) = tokio::io::duplex(1024 * 1024);
+        let client: BoxedStream = Box::pin(client);
+        let sink = WebSocketStream::from_raw_socket(client, Role::Client, None).await.split().0;
+        let relay = WebSocketStream::from_raw_socket(relay, Role::Server, None).await;
+        (RelayWriter::new(sink), relay)
+    }
+
+    #[tokio::test]
+    async fn backpressured_socket_times_out_and_is_not_reused() {
+        let (client, _unread) = tokio::io::duplex(1);
+        let client: BoxedStream = Box::pin(client);
+        let sink = WebSocketStream::from_raw_socket(client, Role::Client, None).await.split().0;
+        let mut writer = RelayWriter::new(sink);
+        let msg = WsMessage::Ping(vec![1].into());
+        assert_eq!(
+            writer.send(msg.clone(), Duration::from_millis(10)).await.unwrap_err(),
+            "relay WebSocket write timed out"
+        );
+        assert!(writer.failed);
+        assert!(writer.send(msg, Duration::ZERO).await.unwrap_err().contains("previously failed"));
+    }
+
+    #[tokio::test]
+    async fn retry_recovers_lost_ack_without_duplicate_delivery() {
+        let (mut sink, mut relay) = relay_connection().await;
+        let mut alice = actor("alice");
+        let mut bob = actor("bob");
+        let offer_id = do_send_pair_offer(&mut alice, &mut sink, "bob", EazyMeshProfile::Compact, vec![])
+            .await.unwrap();
+        handle_incoming_frame(&mut bob, &mut sink, next_frame(&mut relay).await).await;
+        do_accept_pair_offer(&mut bob, &mut sink, &offer_id, vec![]).await.unwrap();
+        handle_incoming_frame(&mut alice, &mut sink, next_frame(&mut relay).await).await;
+        let mut bob_events = bob.events_tx.subscribe();
+        let mut alice_events = alice.events_tx.subscribe();
+        let mut receipts = Vec::new();
+        for text in ["first", "second"] {
+            let (reply, receipt) = oneshot::channel();
+            receipts.push(receipt);
+            handle_command(&mut alice, &mut sink, NodeCommand::SendAppMessage {
+                peer_id: "bob".into(),
+                msg: EazyAppMessage::ChatText { text: text.into() },
+                reply,
+            }).await;
+        }
+        let packet = next_frame(&mut relay).await;
+        handle_incoming_frame(&mut bob, &mut sink, packet).await;
+        assert!(matches!(bob_events.try_recv(), Ok(NodeEvent::MessageReceived { .. })));
+        let ack = next_frame(&mut relay).await;
+
+        let mut wrong_id = ack.clone();
+        if let RelayFrame::AckFrame { msg_id, .. } = &mut wrong_id {
+            msg_id.push('x');
+        }
+        handle_incoming_frame(&mut alice, &mut sink, wrong_id).await;
+        let mut invalid = ack.clone();
+        if let RelayFrame::AckFrame { ack, .. } = &mut invalid {
+            ack.ack_mac[0] ^= 1;
+        }
+        handle_incoming_frame(&mut alice, &mut sink, invalid).await;
+        assert!(matches!(alice_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(receipts[0].try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(do_hop_epoch(&mut alice, &mut sink, "bob").await.is_err());
+
+        // Reconnect before the original ACK reaches Alice. Bob must repeat the ACK once
+        // he sees the exact retransmission, without executing the application message again.
+        drop(relay);
+        drop(sink);
+        let (mut sink, mut relay) = relay_connection().await;
+        retry_inflight_sends(&mut alice, &mut sink, true).await;
+        handle_incoming_frame(&mut bob, &mut sink, next_frame(&mut relay).await).await;
+        let retry_ack = next_frame(&mut relay).await;
+        assert_eq!(serde_json::to_value(&ack).unwrap(), serde_json::to_value(&retry_ack).unwrap());
+        assert!(matches!(bob_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        handle_incoming_frame(&mut alice, &mut sink, retry_ack).await;
+        let first_id = receipts[0].try_recv().unwrap().unwrap();
+        assert!(matches!(alice_events.try_recv(), Ok(NodeEvent::DeliveryAcked { msg_id, .. }) if msg_id == first_id));
+        handle_incoming_frame(&mut alice, &mut sink, ack).await;
+        assert!(matches!(alice_events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+
+        handle_incoming_frame(&mut bob, &mut sink, next_frame(&mut relay).await).await;
+        assert!(matches!(bob_events.try_recv(), Ok(NodeEvent::MessageReceived {
+            msg: EazyAppMessage::ChatText {text}, .. }) if text == "second"));
+        handle_incoming_frame(&mut alice, &mut sink, next_frame(&mut relay).await).await;
+        assert!(receipts[1].try_recv().unwrap().is_ok());
+
+        let (reply, receipt) = oneshot::channel();
+        handle_command(&mut alice, &mut sink, NodeCommand::SendAppMessage {
+            peer_id: "bob".into(),
+            msg: EazyAppMessage::ChatText { text: "unconfirmed".into() },
+            reply,
+        }).await;
+        for _ in 0..=MAX_DELIVERY_RETRIES {
+            retry_inflight_sends(&mut alice, &mut sink, true).await;
+        }
+        assert!(receipt.await.unwrap().unwrap_err().contains("delivery unconfirmed"));
+        assert!(!alice.sessions.contains_key("bob"));
+    }
+
+    #[test]
+    fn pairing_rejects_noncontributory_x25519_keys() {
+        let (a, a_pub) = gen_x25519_keypair().unwrap();
+        let (b, b_pub) = gen_x25519_keypair().unwrap();
+        assert_eq!(*x25519_dh(&a, &b_pub).unwrap(), *x25519_dh(&b, &a_pub).unwrap());
+        let mut one = [0; 32];
+        one[0] = 1;
+        for weak in [[0; 32], one] {
+            assert!(x25519_dh(&a, &weak).is_err());
+        }
+    }
 }

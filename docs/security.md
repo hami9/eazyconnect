@@ -4,7 +4,7 @@
 
 1. **No static or hardcoded credentials**: Eliminate default `admin/admin` accounts and plaintext token files.
 2. **Transport authentication by default**: Reject unencrypted `http://` / `ws://` unless explicitly overridden for isolated lab testing (`--insecure-http`), and support strict TLS SHA-256 certificate pinning (`--tls-pin`).
-3. **Hardware-locked key custody**: Bind local signing keys, file vault keys, and bearer tokens to OS hardware mechanisms (`DPAPI`, `MachineGuid`, TPM presence check).
+3. **Local key custody**: Protect local signing keys, vault keys, and bearer tokens with the current account's credential store. Windows uses user-scoped DPAPI. Signing keys are opened in process memory.
 4. **Zero-knowledge Master Server option**: Enable client-side `--e2e` file encryption (`EZV1`) and end-to-end encrypted CubeHash `/ws` peer sessions so the Master Relay cannot read file contents, chat messages, or hardware serial telemetry.
 5. **Anti-impersonation & anti-traversal hardening**: Pin device `Ed25519` public keys across REST enrollment and WebSocket relay registration, and validate every relative file path and identifier strictly.
 
@@ -15,6 +15,10 @@
 - Passwords are stored using `Argon2id` (`argon2`) salted hashes in `<data-dir>/users.json`.
 - Session bearer tokens (`ezc_<64hex>`, 24-hour TTL) are issued from CSPRNG and stored on disk only as their SHA-256 hex digest in `<data-dir>/tokens.json`.
 
+Persisted client tokens are sealed for the device ID, master address, base path and TLS trust configuration. Changing any of these requires a fresh token. After upgrading from 0.3.0, enter the verified master address and pin again and sign in or enroll. The upgrade preserves profile settings.
+
+Linux requires an unlocked Secret Service collection for the account running each client or master. macOS uses Keychain. Back up existing vault data using the previous version before moving from a legacy machine-ID seal. Preserve the original files for recovery, create a new identity in a separate keystore and enroll it with the administrator. Existing device and peer pins may require administrator or peer approval for the new identity.
+
 ### Device Enrollment & Impersonation Defense
 - Devices enroll via challenge-response: `GET /api/v1/auth/challenge` -> client signs `eazyconnect-http-auth-v2 || nonce || len(client_id) || client_id || len(challenge_id) || challenge_id` with its `Ed25519` key -> `POST /api/v1/auth/verify`.
 - Server supports `EnrollmentPolicy::OpenLan` or `EnrollmentPolicy::InviteCode(code)` checked in constant time (`subtle::ConstantTimeEq`). When active VPN adapters are detected under `OpenLan` (without `--lan-only`), `eazyconnect-server` warns the operator at startup to enable `--invite-code`.
@@ -24,7 +28,7 @@
 
 ### Signed Discovery (`UDP 37020`)
 - `DISCOVER_EAZYCONNECT` probes return a `DiscoveryBeacon` JSON signed with the Master's `Ed25519` key over `eazyconnect-discover-v3 || version || host || port || https || tls_cert_sha256_hex || master_ed25519_pub || alternate_urls`.
-- `discover_masters` verifies every beacon signature (`signature_valid`) before returning it to CLI callers or diagnostics.
+- The beacon carries its own signing key. Obtain the SHA-256 fingerprint independently from the master console or administrator. The desktop uses discovered HTTPS addresses only when the advertised fingerprint matches the configured pin, and verifies the certificate during the TLS handshake. For CA-signed servers, enter the administrator-provided hostname directly.
 
 ## 3. Client-Side E2E File Vault (`EZV1`)
 
@@ -44,7 +48,7 @@ Copying ciphertext off the Master Server or attempting decryption on an unauthor
 - **Transcript & PSK Binding**: Shared ECDH output, transcript (`pair_id`, IDs, ephemeral & `Ed25519` keys), and optional pre-shared key (`--psk`) feed `hmac_sha256_parts` + `hkdf_expand_label` to provision asymmetric TX/RX `DuplexCubeSession` directions plus a human-verifiable `safety_fingerprint` (`XXXX-XXXX-XXXX-XXXX`).
 - **Metadata Padding**: All `EazyAppMessage` variants (`ChatText`, `FileShared`, `SerialData`, `SerialCommand`, `HardwareProbeRequest`, `HardwareProbeResponse`) are encoded into **256-byte bucket multiples** with CSPRNG padding (`encode_padded_bucket`) before CubeHash encryption so the blind relay cannot distinguish chat messages from hardware serial commands or leak exact lengths.
 - **Zero-Oracle & Commit/Rollback**:
-  - Senders keep TX mesh mutation staged (`pending_outbound`) until receiving `DeliveryAck` (`commit_ack`) or rolling back cleanly (`rollback_outbound`) on peer disconnect.
+  - Senders commit staged TX state only for an authentic acknowledgment matching the pending message. A retry resends the original encrypted frame. The receiver can acknowledge that frame again without delivering it twice. When recovery expires, the sender reports delivery as unconfirmed and requires a new pairing.
   - Receivers decrypt via `decrypt_zero_oracle` with `HoneyProfile::ChatPlaintext`, executing constant work without mutating session state or exposing error oracles on tampered/forged frames.
 - **Bit-Rot Repair & Epoch Hopping**:
   - `WirePacket` carries TMR shadow bytes healed automatically by bitwise majority voting (`healed_bits`).

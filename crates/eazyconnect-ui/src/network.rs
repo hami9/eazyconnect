@@ -18,6 +18,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Default, PartialEq, Eq)]
 pub struct NetworkTarget {
     pub url: String,
+    pub trusted_pin: String,
     pub ca: Option<PathBuf>,
     pub allow_http: bool,
 }
@@ -97,10 +98,15 @@ impl NetworkPanel {
     fn sign_in(&mut self, ui: &Ui, rt: &Runtime) {
         let NetworkTarget {
             url,
+            trusted_pin,
             ca,
             allow_http,
         } = &self.target;
-        let pin = self.tls_pin.trim();
+        let pin = if trusted_pin.is_empty() {
+            self.tls_pin.trim()
+        } else {
+            trusted_pin
+        };
         let client = build_http_client_from_cfg(
             Some(url),
             (!pin.is_empty()).then_some(pin),
@@ -299,7 +305,7 @@ impl NetworkPanel {
                 field(ui, "Username", &mut self.username, "admin", false);
                 ui.add_space(4.0);
                 let password = field(ui, "Password", &mut self.password, "", true);
-                if self.target.url.starts_with("https://") {
+                if self.target.url.starts_with("https://") && self.target.trusted_pin.is_empty() {
                     ui.add_space(4.0);
                     field(
                         ui,

@@ -44,7 +44,7 @@ flowchart LR
   - `Standard` (`MeshConfig::standard()`): `100` cubes (`125`B sub-matrix / `32`B core), `25` selected / `20` consumed per transaction, `1000^3` spiral space.
   - `Compact` (`MeshConfig::compact()`): `40` cubes (`64`B sub-matrix / `16`B core), `12` selected / `9` consumed, `256^3` spiral space.
   - `HighCapacity` (`MeshConfig::high_capacity()`): `160` cubes (`256`B sub-matrix / `64`B core), `40` selected / `32` consumed, `2000^3` spiral space.
-- Protects each peer packet with `DeliveryAck`-gated TX state transitions (plus rollback on offline peer or drop), `X25519` epoch ratcheting, Triple Modular Redundancy bit-rot repair, and constant-work `decrypt_zero_oracle` DTE deception.
+- Protects each peer packet with `DeliveryAck`-gated TX state transitions, `X25519` epoch ratcheting, Triple Modular Redundancy bit-rot repair, and constant-work `decrypt_zero_oracle` DTE deception.
 
 ### 2. `crates/eazyconnect-hw`
 - `keystore`: OS-sealed `DeviceIdentity` (`*.eazyconnect-id.json`), `seal_local_secret` / `unseal_local_secret`, TOFU peer public-key pins, TPM 2.0 CNG detection, and `MachineGuid` lookup binding into `OsBoundHardwareProvider`.
@@ -66,11 +66,11 @@ flowchart LR
 
 ### 5. `crates/eazyconnect-client`
 - `MasterHttpClient` over `tokio-rustls` + `hyper` with enforced HTTPS/pin verification, TCP keepalive, 15s connect timeout, and scaled slow-link transfer timeouts.
-- `EazyNode` managing non-blocking WSS transport with 20s heartbeats, stateful `auto_reconnect` (rolling back un-ACKed `inflight` TX packets cleanly), per-peer outbound `DeliveryAck` queuing, `X25519` pairing, E2E chat, and encrypted hardware serial bridge dispatch.
+- `EazyNode` managing non-blocking WSS transport with 20s heartbeats, stateful `auto_reconnect` (retrying the same unacknowledged encrypted packet), per-peer outbound `DeliveryAck` queuing, `X25519` pairing, E2E chat, and encrypted hardware serial bridge dispatch.
 - Shared `session` vault/TLS resolution helpers, `sync` folder delta uploader, `diag` host/network/LAN collector, and CLI binary `eazyconnect-client` (including `ui` launcher).
 
 ### 6. `crates/eazyconnect-ui` & `installer/`
-- Native responsive Discord-style desktop chat application `eazyconnect-ui.exe` powered by `eframe`/`egui` (`widgets.rs` button primitives + `LayoutMetrics` responsive layout) and `rfd`, supporting CubeHash E2E chunked file transfers (`+` attach button, progress bar, inline image thumbnails & Save cards) and automating UDP discovery, TLS pin acquisition, device enrollment, WSS auto-reconnect, and background CubeHash pairing behind a clean Chat / Profile / Settings (`Account`, `Theme`, `Connection`) experience.
+- Native responsive Discord-style desktop chat application `eazyconnect-ui.exe` powered by `eframe`/`egui` (`widgets.rs` button primitives + `LayoutMetrics` responsive layout) and `rfd`, supporting CubeHash E2E chunked file transfers (`+` attach button, progress bar, inline image thumbnails & Save cards), UDP discovery with independently verified TLS pins, device enrollment, WSS auto-reconnect, and background CubeHash pairing behind a clean Chat / Profile / Settings (`Account`, `Theme`, `Connection`) experience.
 - Simplified 3-card Windows WPF Setup & Prerequisite Wizard (`installer/EazyConnect-Setup.ps1` + `Setup-EazyConnect.bat`) with instant async scanning + Inno Setup 6 build script (`installer/build-installer.ps1`).
 
 ## Master Server API Endpoints

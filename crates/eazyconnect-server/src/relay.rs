@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
 use cubehash_core::PayloadMode;
+use eazyconnect_core::protocol::CUBEHASH_RELAY_PROTOCOL;
 use eazyconnect_core::{
     epoch_hop_sign_bytes, pair_offer_sign_bytes, relay_auth_challenge_sign_bytes, PeerIdentity,
     RelayFrame, RelayTelemetrySnapshot, RelayTrafficEvent,
@@ -22,7 +23,7 @@ const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 
 struct ActivePeer {
     conn_id: u64,
-    current_wire: bool,
+    wire_protocol: Option<axum::http::HeaderValue>,
     ed25519_pub: [u8; 32],
     tx: mpsc::UnboundedSender<Message>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -117,10 +118,10 @@ impl BlindRelayState {
             return;
         };
         let (peer, message) = match clients.get(&event.to) {
-            Some(target) if target.current_wire != sender.current_wire => {
+            Some(target) if target.wire_protocol != sender.wire_protocol => {
                 let err = RelayFrame::RelayError {
                     code: "cubehash_version_mismatch".to_string(),
-                    detail: format!("Both clients must use the same CubeHash wire version to connect to '{}'. Update both clients to CubeHash 1.0.2.", event.to),
+                    detail: format!("Both clients must use the same CubeHash wire version to connect to '{}'. Update both clients to the current EazyConnect version.", event.to),
                     peer: Some(event.to),
                 };
                 if let Ok(text) = serde_json::to_string(&err) {
@@ -180,7 +181,7 @@ async fn send_ws_error(tx: &mpsc::UnboundedSender<Message>, code: &str, detail: 
 
 pub async fn handle_relay_socket(socket: WebSocket, state: BlindRelayState) {
     let conn_id = state.conn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let current_wire = socket.protocol().is_some();
+    let wire_protocol = socket.protocol().cloned();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
@@ -272,7 +273,7 @@ pub async fn handle_relay_socket(socket: WebSocket, state: BlindRelayState) {
                         clean_id.clone(),
                         ActivePeer {
                             conn_id,
-                            current_wire,
+                            wire_protocol: wire_protocol.clone(),
                             ed25519_pub,
                             tx: tx.clone(),
                             shutdown_tx: Some(shutdown_tx),
@@ -504,11 +505,26 @@ pub async fn handle_relay_socket(socket: WebSocket, state: BlindRelayState) {
                 to,
                 new_epoch,
                 epoch_eph_pub,
+                epoch_hop_mac,
                 sender_ed25519_pub,
                 signature,
             } => {
-                let sign_msg =
-                    epoch_hop_sign_bytes(from, to, *new_epoch, epoch_eph_pub, sender_ed25519_pub);
+                let uses_authenticated_epoch = wire_protocol
+                    .as_ref()
+                    .is_some_and(|protocol| protocol == CUBEHASH_RELAY_PROTOCOL);
+                if uses_authenticated_epoch != epoch_hop_mac.is_some() {
+                    send_ws_error(&tx, "bad_frame", "epoch hop format does not match relay protocol")
+                        .await;
+                    continue;
+                }
+                let sign_msg = epoch_hop_sign_bytes(
+                    from,
+                    to,
+                    *new_epoch,
+                    epoch_eph_pub,
+                    epoch_hop_mac.as_ref(),
+                    sender_ed25519_pub,
+                );
                 if sender_ed25519_pub != &authed_pub
                     || !DeviceIdentity::verify_signature(sender_ed25519_pub, &sign_msg, signature)
                 {

@@ -357,15 +357,22 @@ pub fn parse_endpoint_url(raw: &str) -> Result<ParsedEndpoint, String> {
         let end = stripped
             .find(']')
             .ok_or_else(|| "invalid IPv6 host in URL".to_string())?;
-        let ip_part = &stripped[..end];
+        let ip_part = stripped[..end]
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 host in URL".to_string())?;
         let after = &stripped[end + 1..];
         let port = if let Some(p) = after.strip_prefix(':') {
             p.parse::<u16>().map_err(|_| "invalid port in URL")?
-        } else {
+        } else if after.is_empty() {
             default_port
+        } else {
+            return Err("invalid characters after IPv6 host in URL".to_string());
         };
         (ip_part.to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("IPv6 hosts must be enclosed in brackets".to_string());
+        }
         let port = p.parse::<u16>().map_err(|_| "invalid port in URL")?;
         (h.to_string(), port)
     } else {

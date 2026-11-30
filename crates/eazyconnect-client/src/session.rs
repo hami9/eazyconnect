@@ -35,15 +35,9 @@ pub fn resolve_url_and_tls(
                 .to_string()
         })?;
 
-    let effective_pin = tls_pin_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            cfg.tls_pin_hex
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let explicit_pin = tls_pin_override.map(str::trim).filter(|s| !s.is_empty());
+    let saved_pin = cfg.tls_pin_hex.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let effective_pin = explicit_pin.or(saved_pin.filter(|_| tls_ca_override.is_none()));
 
     let tls = if let Some(pin_hex) = effective_pin {
         ClientTlsConfig::PinnedCertSha256(parse_sha256_pin_hex(pin_hex)?)
@@ -85,10 +79,14 @@ pub fn build_http_client_from_cfg(
     Ok((client, url, tls))
 }
 
-/// Unseals the stored DPAPI bearer token for `client_id`.
-pub fn load_bearer_token(client_id: &str, cfg: &ClientConfig) -> Result<String, String> {
-    cfg.load_token(client_id)?
-        .ok_or_else(|| "no sealed session token stored; run enroll or login first".to_string())
+/// Loads a bearer only for the effective device, master address, and TLS trust policy.
+pub fn load_bearer_token(
+    client: &MasterHttpClient,
+    client_id: &str,
+    cfg: &ClientConfig,
+) -> Result<String, String> {
+    client.token_scope(client_id).load(cfg)?
+        .ok_or_else(|| "no session for this master; run enroll or login first".to_string())
 }
 
 /// Returns the sealed E2E file vault key path colocated next to `config.json`.
@@ -109,7 +107,8 @@ pub fn load_or_create_vault_key(
         return parse_sha256_pin_hex(hex_str);
     }
     let path = vault_key_path(config_path)?;
-    if path.exists() {
+    let file = eazyconnect_hw::PrivateFile::lock(&path).map_err(|e| e.to_string())?;
+    if path.try_exists().map_err(|e| e.to_string())? {
         let hex_blob = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let raw = unseal_local_secret(&format!("{client_id}-vault"), hex_blob.trim())?;
         return <[u8; 32]>::try_from(raw.as_slice())
@@ -118,11 +117,37 @@ pub fn load_or_create_vault_key(
     let mut key = [0u8; 32];
     getrandom::getrandom(&mut key).map_err(|e| e.to_string())?;
     let sealed = seal_local_secret(&format!("{client_id}-vault"), &key)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::write(&path, sealed).map_err(|e| e.to_string())?;
+    file.write(sealed.as_bytes()).map_err(|e| e.to_string())?;
     Ok(key)
+}
+
+#[cfg(test)]
+mod vault_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_first_use_keeps_the_same_vault_key() {
+        let mut unique = [0; 16];
+        getrandom::getrandom(&mut unique).unwrap();
+        let directory = std::env::temp_dir().join(format!("eazy-vault-{}", hex::encode(unique)));
+        fs::create_dir(&directory).unwrap();
+        let config = directory.join("config.json");
+        let start = std::sync::Barrier::new(4);
+        let keys = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    load_or_create_vault_key(Some(&config), "device", None).unwrap()
+                })
+            }).collect();
+            workers.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
+        });
+        let stored = load_or_create_vault_key(Some(&config), "device", None).unwrap();
+        assert!(keys.iter().all(|key| key == &stored));
+        let path = vault_key_path(Some(&config)).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(load_or_create_vault_key(Some(&config), "other", None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

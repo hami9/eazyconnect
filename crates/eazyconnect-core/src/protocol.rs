@@ -12,8 +12,9 @@ use zeroize::Zeroize;
 pub const APP_BUCKET_BYTES: usize = 256;
 pub const FILE_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_E2E_CHAT_FILE_BYTES: usize = 25 * 1024 * 1024;
-/// Relay subprotocol for the packet authentication and ratchet introduced by CubeHash 1.0.2.
-pub const CUBEHASH_RELAY_PROTOCOL: &str = "eazyconnect.cubehash.1.0.2";
+/// Relay subprotocol for the authenticated epoch hop introduced by CubeHash 1.0.3.
+pub const CUBEHASH_PREVIOUS_RELAY_PROTOCOL: &str = "eazyconnect.cubehash.1.0.2";
+pub const CUBEHASH_RELAY_PROTOCOL: &str = "eazyconnect.cubehash.1.0.3";
 
 /// Custom serde module for binary chunks encoded cleanly as Base64 inside JSON payloads.
 pub mod b64_serde {
@@ -147,6 +148,8 @@ pub enum RelayFrame {
         to: String,
         new_epoch: u64,
         epoch_eph_pub: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch_hop_mac: Option<[u8; 32]>,
         sender_ed25519_pub: [u8; 32],
         #[serde(with = "sig64_serde")]
         signature: [u8; 64],
@@ -418,14 +421,22 @@ pub fn epoch_hop_sign_bytes(
     to: &str,
     new_epoch: u64,
     epoch_eph_pub: &[u8; 32],
+    epoch_hop_mac: Option<&[u8; 32]>,
     sender_ed25519_pub: &[u8; 32],
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(128);
-    buf.extend_from_slice(b"eazyconnect-epoch-hop-v2");
+    buf.extend_from_slice(if epoch_hop_mac.is_some() {
+        b"eazyconnect-epoch-hop-v3"
+    } else {
+        b"eazyconnect-epoch-hop-v2"
+    });
     push_lp_bytes(&mut buf, from.as_bytes());
     push_lp_bytes(&mut buf, to.as_bytes());
     buf.extend_from_slice(&new_epoch.to_le_bytes());
     buf.extend_from_slice(epoch_eph_pub);
+    if let Some(mac) = epoch_hop_mac {
+        buf.extend_from_slice(mac);
+    }
     buf.extend_from_slice(sender_ed25519_pub);
     buf
 }

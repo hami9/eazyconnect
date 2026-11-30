@@ -1,7 +1,7 @@
 [Setup]
 AppId={{7E8E6E42-9A55-4B1C-8A0A-E42C12000210}
 AppName=EazyConnect
-AppVersion=0.3.0
+AppVersion=0.4.0
 AppPublisher=EazyConnect Contributors
 AppPublisherURL=https://github.com/hami9/eazyconnect
 DefaultDirName={localappdata}\Programs\EazyConnect
@@ -10,7 +10,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\installer_out
-OutputBaseFilename=EazyConnect-Setup-v0.3.0-windows-x86_64
+OutputBaseFilename=EazyConnect-Setup-v0.4.0-windows-x86_64
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern dark
@@ -32,6 +32,7 @@ Name: "wizard"; Description: "Prerequisite & VPN Setup UI (EazyConnect-Setup.ps1
 Source: "..\target\release\eazyconnect-ui.exe"; DestDir: "{app}"; Components: ui; Flags: ignoreversion
 Source: "..\target\release\eazyconnect-client.exe"; DestDir: "{app}"; Components: cli; Flags: ignoreversion
 Source: "..\target\release\eazyconnect-server.exe"; DestDir: "{app}"; Components: server; Flags: ignoreversion
+Source: "update-master.ps1"; DestDir: "{app}"; Components: server; Flags: ignoreversion
 Source: "EazyConnect-Setup.ps1"; DestDir: "{app}\installer"; Components: wizard; Flags: ignoreversion
 Source: "..\Setup-EazyConnect.bat"; DestDir: "{app}"; Components: wizard; Flags: ignoreversion
 Source: "eazyconnect.ico"; DestDir: "{app}"; Flags: ignoreversion
