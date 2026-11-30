@@ -104,14 +104,14 @@ if (Get-Process -Name 'eazyconnect-server' -ErrorAction SilentlyContinue |
     Where-Object { !$_.Path -or $_.Path -ieq $MasterPath }) {
     throw 'Stop the master and any task that restarts it before applying the update.'
 }
-$replacement = "$MasterPath.$([Guid]::NewGuid().ToString('N')).update"
-$backup = "$MasterPath.$CurrentVersion.backup"
+$operation = [Guid]::NewGuid().ToString('N')
+$replacement = "$MasterPath.$operation.update"
+$backup = "$MasterPath.$CurrentVersion.$operation.backup"
 try {
     [IO.File]::Copy($destination, $replacement)
     if ((Get-FileHash -LiteralPath $replacement -Algorithm SHA256).Hash -ne $digest) {
         throw 'The staged master update failed SHA-256 verification.'
     }
-    if ([IO.File]::Exists($backup)) { throw "A rollback backup already exists at $backup." }
     [IO.File]::Replace($replacement, $MasterPath, $backup)
     Write-Output "Installed master $releaseVersion. Previous executable saved at $backup."
 } finally {

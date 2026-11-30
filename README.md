@@ -87,6 +87,8 @@ CubeHash 1.0.3 authenticates epoch changes and supports recovery after an acknow
 
 On Windows x64, run the bundled updater from the folder containing `eazyconnect-server.exe`. Register it under the account that runs the master. The task checks daily while that account is signed in and stages the SHA-256-verified binary from the latest stable GitHub release under `%LOCALAPPDATA%\EazyConnect\updates`.
 
+If Windows flags the script as downloaded, compare its SHA-256 with `SHA256SUMS.txt` from the official release, then run `Unblock-File -LiteralPath .\update-master.ps1`.
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\update-master.ps1 -Register
 ```
